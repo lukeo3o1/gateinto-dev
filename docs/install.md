@@ -867,12 +867,12 @@ following with the Microsoft Software Key Storage Provider (the runners have no 
   prefix, keeps the handler, and the next `setup` creates a different SPKI;
 - the script also checks the config template: the first install creates
   `%APPDATA%\Gateinto\gateinto.toml` with exactly the template's content; the file is then
-  edited with its write time set back to its creation time, and a forced repair
-  (`msiexec /fa`), a default repair (`msiexec /f`), a same-version major upgrade to a second
-  build and back, both uninstalls, the reinstall and another `msiexec /fa` keep the edited
-  content. These checks were added after the
-  last recorded CI run and have not run on Windows yet. A unit test checks that the template
-  parses to the built-in defaults and comments out every setting of `config.example.toml`.
+  edited with its write time set back to its creation time, and a forced repair (`msiexec /fa`),
+  a default repair (`msiexec /f`), a same-version major upgrade to a second build and back, both
+  uninstalls, the reinstall and another `msiexec /fa` keep the edited content. These checks
+  passed for x64 and for x86 under WOW64 on 48379fb (CI run 46252111394). A unit test checks
+  that the template parses to the built-in defaults and comments out every setting of
+  `config.example.toml`.
 
 For manual testing, CI runs on a push to `master` and on pull requests, unless they change only
 Markdown or `docs/` files other than `README.md` and `docs/quickstart.md`; when the x64

@@ -608,21 +608,24 @@ Transparent sessions (Windows only) route the IPv4 TCP connections of the
 processes in a session's job through the session's route by IP address,
 with an elevated `gateinto divert` helper and the WinDivert 2.2.2 driver;
 see [design/transparent-session.md](design/transparent-session.md). Nothing
-about them has been verified on client Windows. The only runtime evidence of
-the packet path is two experiments on GitHub-hosted `windows-2022` and
-`windows-2025` images, elevated, IPv4 only, with one external destination
-and small samples, run with an experimental engine and bridge rather than
-Gateinto's helper and listener
-([Evidence](design/transparent-session.md#evidence)). On 13cf1fe their
-Windows unit tests ran on `windows-latest` in CI, also under WOW64, and the
-`msi` jobs installed and removed the WinDivert files. The hosted runners are
-elevated, so nothing has run unelevated on Windows. The GUI's window code
-has no tests; CI only builds and lints it. The agent's Windows engine is
-tested only by `tests/transparent_windows.rs`, whose elevated CI job
-`transparent-windows` has not run yet, so Gateinto's helper has never
-opened a WinDivert handle, and the agent has never started it through
-`ShellExecuteExW`. Test and packaging status is in
-[verification.md](verification.md).
+about them has been verified on client Windows. Two experiments on
+GitHub-hosted `windows-2022` and `windows-2025` images, elevated, IPv4 only,
+with one external destination and small samples, ran the packet path with
+an experimental engine and bridge rather than Gateinto's helper and listener
+([Evidence](design/transparent-session.md#evidence)). On 13cf1fe the
+Windows unit tests of transparent sessions ran on `windows-latest` in CI,
+also under WOW64, and the `msi` jobs installed and removed the WinDivert
+files. The agent's Windows engine is tested only by
+`tests/transparent_windows.rs`, whose elevated CI job `transparent-windows`
+passed on 48379fb (CI run 46252111394) on Windows Server 2025 x64 with the
+pinned x64 WinDivert files: an elevated agent started Gateinto's helper
+through `ShellExecuteExW` with `runas`, the helper opened a WinDivert handle
+and added and deleted its firewall rule, and the tagged TCP connections of
+transparent terminal sessions were routed through the transparent listener
+to an in-process gateway on loopback. The hosted runners are elevated, so
+nothing has run unelevated on Windows and the UAC prompt is untested. The
+GUI's window code has no tests; CI only builds and lints it. Test and
+packaging status is in [verification.md](verification.md).
 
 The gateway must accept `CONNECT` to IP literals. A transparently routed
 connection names its target by IPv4 address and port, never by host name,
@@ -635,9 +638,9 @@ Expected behaviour and status, from the design's [compatibility
 table](design/transparent-session.md#compatibility):
 
 - Windows Server 2022 and 2025, elevated, IPv4 TCP: routed, and untagged
-  traffic goes direct. Seen only in Experiment 2, with small samples. The
-  `transparent-windows` CI job checks it on `windows-latest` with
-  Gateinto's helper; it has not run yet.
+  traffic goes direct. Seen in Experiment 2, with small samples, and with
+  Gateinto's helper only on Windows Server 2025 x64, where the
+  `transparent-windows` CI job passed on 48379fb.
 - Windows 10 1607 and later and Windows 11: as on Server. Needs
   verification.
 - Windows before 10 1607, the experimental Windows 7 build and ARM64:
@@ -726,11 +729,13 @@ Design-only, not exercised at all:
 - The verification dialog on a real Windows desktop: "Open verification"
   through `ShellExecuteExW` with the default browser, "Copy link", scanning
   the QR code with a phone, and the dialog on Windows 7.
-- Transparent sessions end to end: the helper with a WinDivert handle, its
-  UAC prompt and a connection routed through the transparent listener, on
-  any Windows. The `transparent-windows` CI job checks all but the UAC
-  prompt on an elevated `windows-latest` runner; it has not run yet. See
-  [Transparent sessions](#transparent-sessions).
+- Transparent sessions with an unelevated agent and its UAC prompt, on
+  client editions of Windows, as an i686 build under WOW64, with "block all
+  incoming connections", on IPv6-capable networks, against the production
+  gateway and with browsers. The `transparent-windows` CI job ran
+  transparent terminal sessions only from an elevated agent on Windows
+  Server 2025 x64, against an in-process gateway on loopback, and passed
+  there on 48379fb. See [Transparent sessions](#transparent-sessions).
 
 ## Open issues
 
