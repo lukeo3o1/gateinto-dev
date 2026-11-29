@@ -43,7 +43,7 @@ use super::windivert::{Address, FILES, PinnedFile, recv_error};
 use crate::token::Handle;
 
 const MUTEX: &str = r"Global\Gateinto-divert";
-const NETSH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const NETSH_TIMEOUT: Duration = Duration::from_secs(10);
 const PIPE_WRITE_TIMEOUT_MS: u32 = 2000;
 const LAYER_NETWORK: c_int = 0;
 const PARAM_VERSION_MAJOR: c_int = 3;

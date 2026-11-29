@@ -33,16 +33,19 @@ On 13cf1fe (PR #118, CI run 45860119701) the Windows unit tests of
 the host's address table, the listener socket, the agent side of the helper
 and the availability probes ran on `windows-latest` in CI, also as an i686
 build under WOW64. The hosted runners are elevated, so none of these tests
-has run unelevated. The agent's Windows engine and the GUI's window code
-have no tests of their own; CI builds and lints them. The helper has never
-opened a WinDivert handle and `ShellExecuteExW` has never been called. The
-design rests on premises that have not been verified: the evidence is two
-experiments on GitHub-hosted Windows Server images ([Evidence](#evidence))
-and, for one premise, a CI unit test. Nothing has been tried on a client
-edition of Windows, unelevated, over IPv6, or next to a VPN or antivirus
-product. Those premises are listed under [Needs
-verification](#needs-verification). Names marked *(proposed)* do not exist
-in the code yet; every other name refers to the code at the time of writing.
+has run unelevated. Step 7, the Windows CI integration test
+(`tests/transparent_windows.rs`, run by the elevated `transparent-windows`
+job), is implemented and has not run yet. It is the only test of the agent's
+Windows engine; the GUI's window code has no tests of its own, and CI builds
+and lints both. The helper has never opened a WinDivert handle and
+`ShellExecuteExW` has never been called. The design rests on premises that
+have not been verified: the evidence is two experiments on GitHub-hosted
+Windows Server images ([Evidence](#evidence)) and, for one premise, a CI
+unit test. Nothing has been tried on a client edition of Windows,
+unelevated, over IPv6, or next to a VPN or antivirus product. Those premises
+are listed under [Needs verification](#needs-verification). Names marked
+*(proposed)* do not exist in the code yet; every other name refers to the
+code at the time of writing.
 
 ## Summary
 
@@ -2201,7 +2204,7 @@ protocol lines it writes and the agent-side reader, with a fuzz target
 order of the helper sequence and its cleanup with a recording fake
 platform.
 
-**(c) Windows CI integration (elevated hosted runner, proposed
+**(c) Windows CI integration (elevated hosted runner,
 `tests/transparent_windows.rs`, serialized):** a workflow setup step
 downloads the pinned WinDivert release and verifies it by SHA-256 before
 the tests run; no test downloads anything. No internet: the client in a
@@ -2230,6 +2233,16 @@ whatever the target. Cases:
   is gone either way;
 - tagged UDP is contained (engine counter equals datagrams sent);
 - a large upload through the transparent path (large send offload).
+
+The `transparent-windows` CI job runs these ignored tests one at a time; it
+has not run yet. The tests require an elevated process. Each session is a
+transparent terminal whose shell is the test binary, and the foreign owner
+is a process the test starts in a job of its own with the same tag. Stopping
+the helper is checked twice: through `gateinto stop`, and by killing the
+helper, which closes its session and leaves its rule for the next helper to
+replace. The routed test prints the firewall's current profile and the
+upload test the adapters' large send offload state, because the firewall and
+offload premises are exercised only where those are on.
 
 **(d) Type-check only from Linux:** the Windows-only code (job tag, helper,
 WinDivert binding, firewall, `ShellExecuteExW`) with the recipe in
@@ -2365,13 +2378,13 @@ code to pass it, then a refactor.
    and the session marks (`transparent::state`); and the listener's
    dispatch loop with its in-flight bound (`transparent::serve`).
 5. **Agent wiring** (implemented; the Windows unit tests ran on
-   `windows-latest` in CI, also under WOW64; the agent's Windows engine and
-   the GUI's window code have no tests, and `ShellExecuteExW` has never been
-   called). On-demand helper with `ShellExecuteExW`, the order of
-   operations, fail-closed handling, `[transparent]`, the CLI flags, the IPC
-   mode, the GUI option, `SessionInfo::transparent` and the `status` lines;
-   `Win32_UI_Shell` in `Cargo.toml` and `shell32.dll` in the Windows 7
-   import allow-list.
+   `windows-latest` in CI, also under WOW64; the agent's Windows engine is
+   tested only by step 7, which has not run yet, the GUI's window code has
+   no tests, and `ShellExecuteExW` has never been called). On-demand helper
+   with `ShellExecuteExW`, the order of operations, fail-closed handling,
+   `[transparent]`, the CLI flags, the IPC mode, the GUI option,
+   `SessionInfo::transparent` and the `status` lines; `Win32_UI_Shell` in
+   `Cargo.toml` and `shell32.dll` in the Windows 7 import allow-list.
    Implemented so far: the agent side of the helper
    (`transparent::helper`: the previous-helper wait, the pipe with its DACL,
    the launch, the first status line with the pid check, the drain and the
@@ -2393,7 +2406,9 @@ code to pass it, then a refactor.
      manifest tests, the availability cache, and the install page.
    - 6b. **Security and compatibility pages** (implemented). The security
      model, threat model, security boundaries and compatibility pages.
-7. **Windows CI integration test** on an elevated runner.
+7. **Windows CI integration test** on an elevated runner (implemented as
+   `tests/transparent_windows.rs` and the `transparent-windows` CI job,
+   which has not run yet).
 
 ## Needs verification
 
@@ -2408,13 +2423,19 @@ would need a design change if they fail. Results go to
 - Behaviour on Windows 10 and 11 client editions, including Home. No
   fallback.
 - WinDivert does not re-divert a handle's own injected packets to that same
-  handle, which the inbound-drop clause relies on. No fallback.
+  handle, which the inbound-drop clause relies on. No fallback. Checked by
+  the CI integration test, which has not run yet: a routed connection echoes
+  and the engine counts no dropped inbound packet.
 - Injected inbound packets pass Windows Firewall with the scoped rule, also
   with "block all incoming connections" and on public networks; the
-  fallback for the rule itself is `INetFwPolicy2`.
+  fallback for the rule itself is `INetFwPolicy2`. The CI integration test,
+  which has not run yet, checks only the runner's own firewall profile,
+  which it prints.
 - The exact `netsh advfirewall firewall add rule` and `delete rule` syntax
   and exit codes, including that `delete rule` exits non-zero when nothing
-  matches.
+  matches. Checked by the CI integration test, which has not run yet: the
+  rule is listed with the listener port while the helper runs and is gone
+  after it ends, and a further `delete rule` exits non-zero.
 - Listening only after the rule exists avoids the firewall's "allow this
   app" prompt.
 - A reset accepted socket leaves `ESTABLISHED` (its row disappears, or is
@@ -2425,7 +2446,8 @@ would need a design change if they fail. Results go to
   also under WOW64, on 13cf1fe; client editions are untested.
 - TCP-table rows are visible at accept time and taking the original
   destination from them is reliable;
-  fallback: a per-flow message from the helper.
+  fallback: a per-flow message from the helper. Checked for single
+  connections by the CI integration test, which has not run yet.
 - Dual-stack IPv6 sockets carrying IPv4 appear in the IPv6 table with
   IPv4-mapped addresses at accept time.
 - The production gateway accepts `CONNECT` to IP literals under its policy.
@@ -2445,7 +2467,9 @@ would need a design change if they fail. Results go to
   IPv6 SYNs.
 - Under large send offload, whether an outbound packet captured at the
   NETWORK layer has an IPv4 total length equal to the captured length (the
-  helper injects the captured length).
+  helper injects the captured length). The CI integration test, which has
+  not run yet, checks it with a 16 MiB upload and prints whether the
+  runner's adapters offload.
 - The i686 build under WOW64 with the x86 `WinDivert.dll` and the 64-bit
   driver.
 - The pipe DACL when UAC is answered with a different administrator
@@ -2464,7 +2488,8 @@ would need a design change if they fail. Results go to
   because shell extensions may run; none is expected for an executable.
   Fallback: run the call on a thread of its own after
   `CoInitializeEx(COINIT_APARTMENTTHREADED)`, which adds `ole32.dll`
-  (present on Windows 7) to the imports.
+  (present on Windows 7) to the imports. Checked only for an elevated agent
+  by the CI integration test, which has not run yet.
 - `ShellExecuteExW` accepts the image path `std::env::current_exe` returns
   when the agent was started through a `\\?\` path.
 - The consent prompt still appears with `SEE_MASK_FLAG_NO_UI`, which is
@@ -2477,11 +2502,15 @@ would need a design change if they fail. Results go to
 - Holding the WinDivert files open without write or delete sharing prevents
   replacing them (and renaming their directory or any ancestor of it) until
   the driver and the DLL are loaded, and still lets `LoadLibraryExW` and the
-  driver load open them (unit tests for the first part exist and have not
-  run on Windows).
+  driver load open them (unit tests for the first part ran on
+  `windows-latest` in CI on 13cf1fe, also under WOW64). The second part is
+  checked by the CI integration test, which has not run yet: the helper
+  loads the DLL and the driver from the files it holds.
 - `WinDivertShutdown` wakes a `WinDivertRecv` that is already blocked on a
   handle with no traffic. If it does not, the helper still ends, through
   the shutdown watchdog, up to 5 s later and with exit code 5 instead of 0.
+  The CI integration test, which has not run yet, records which exit code
+  the helper ends with after the agent ends.
 - The 32-bit build starts the `netsh.exe` that `GetSystemDirectoryW` names,
   `C:\Windows\System32`; under WOW64 the file system redirector runs
   `C:\Windows\SysWOW64\netsh.exe` instead. The rules live in the firewall

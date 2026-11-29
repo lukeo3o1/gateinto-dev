@@ -49,7 +49,7 @@ script the `ci.yml` `msi` job also runs.
 | `aws-lc-rs` | 1.18.2 | Crypto provider | Pulled in by `rustls/aws_lc_rs`. Also a direct dependency for SHA-256 fingerprints and the device key self-test signature check; this resolves to the same package, so `Cargo.lock` gains no new crate. |
 | `aws-lc-sys` | 0.46.0 | AWS-LC build | Transitive. |
 | `rustls-cng` | 0.7.1 | CNG key handle, certificate store | Requires `rustls ^0.23` and `windows-sys ^0.61`. Used with `default-features = false` so it does not enable `rustls/tls12`. `NCryptKey::sign` (`NCryptSignHash`) signs digests. `CertStore::open(CurrentUser, "My")` and `find_all` enumerate `CurrentUser\My`. Its `CngSigningKey` is not used, because it hashes with `BCryptHash` (Windows 10 or later, a static import). Gateinto's own `p256_signer::P256SigningKey` signs TLS 1.3 client authentication and certificates instead: it hashes with aws-lc-rs and DER-encodes the raw signature. That key does not implement `SigningKey::public_key`, so rustls' `CertifiedKey::keys_match` cannot be used; Gateinto compares the certificate's SPKI with the device key's itself. |
-| `windows-sys` | 0.61.2 | NCrypt, TBS, registry, token and process FFI | Same major as `rustls-cng`, so key handles are the same type. Features `Win32_System_Registry` (URI handler registration and Chrome and Edge `App Paths`), `Win32_Security_Authorization` (the user's SID as a string, the agent pipe's security descriptor with its owner and DACL, and the client's check of the pipe owner with `GetSecurityInfo`) and `Win32_System_Threading` (the current process token that gives the user's SID, detached agent process flags) were added for the launch URI. `Win32_Storage_FileSystem` also provides `READ_CONTROL` and `SECURITY_IDENTIFICATION` for the agent's probe of an existing pipe. `Win32_System_LibraryLoader` loads `Tbsi_GetDeviceInfo` at runtime; `Win32_System_TpmBaseServices` is kept only for `TPM_DEVICE_INFO`. `Win32_UI_WindowsAndMessaging` (`MessageBoxW`) and `Win32_System_StationsAndDesktops` (`GetProcessWindowStation`, `GetUserObjectInformationW`) show the confirmation for a gateway from a link; all three exist on Windows 7 and are in the import allow-list. `Win32_System_Console` adds `GetConsoleProcessList` to distinguish a temporary launch console from a shared terminal for error notifications; that API exists on Windows XP and later and is in the Windows 7 import allow-list. The transparent session helper (`src/divert/windows.rs`) adds `Win32_System_IO` (`OVERLAPPED`, `GetOverlappedResult` and `CancelIoEx` for the overlapped liveness pipe), `Win32_System_Pipes` (`GetNamedPipeServerProcessId`) and `Win32_System_SystemInformation` (`GetSystemDirectoryW`, the absolute path of `netsh.exe`); its new static imports `CreateEventW`, `CreateMutexW`, `GetNamedPipeServerProcessId` (Windows Vista and later) and `WaitForMultipleObjects` are in the Windows 7 import allow-list. The agent side of the helper (`src/transparent/helper/windows.rs`) adds `Win32_UI_Shell` (`ShellExecuteExW`, `SHELLEXECUTEINFOW` and the `SEE_MASK_*` flags) and uses `GetNamedPipeClientProcessId` from `Win32_System_Pipes` and `GetProcessId` from `Win32_System_Threading`; its new static imports `shell32.dll ShellExecuteExW`, `GetNamedPipeClientProcessId` (Windows Vista and later) and `GetProcessId` (Windows XP SP1 and later) are in the Windows 7 import allow-list. The availability check (`src/transparent/availability/windows.rs`) looks `RtlGetVersion` and `IsWow64Process2` (Windows 10 1511 and later) up at runtime, so neither is a static import. Features do not change `Cargo.lock`. |
+| `windows-sys` | 0.61.2 | NCrypt, TBS, registry, token and process FFI | Same major as `rustls-cng`, so key handles are the same type. Features `Win32_System_Registry` (URI handler registration and Chrome and Edge `App Paths`), `Win32_Security_Authorization` (the user's SID as a string, the agent pipe's security descriptor with its owner and DACL, and the client's check of the pipe owner with `GetSecurityInfo`) and `Win32_System_Threading` (the current process token that gives the user's SID, detached agent process flags) were added for the launch URI. `Win32_Storage_FileSystem` also provides `READ_CONTROL` and `SECURITY_IDENTIFICATION` for the agent's probe of an existing pipe. `Win32_System_LibraryLoader` loads `Tbsi_GetDeviceInfo` at runtime; `Win32_System_TpmBaseServices` is kept only for `TPM_DEVICE_INFO`. `Win32_UI_WindowsAndMessaging` (`MessageBoxW`) and `Win32_System_StationsAndDesktops` (`GetProcessWindowStation`, `GetUserObjectInformationW`) show the confirmation for a gateway from a link; all three exist on Windows 7 and are in the import allow-list. `Win32_System_Console` adds `GetConsoleProcessList` to distinguish a temporary launch console from a shared terminal for error notifications; that API exists on Windows XP and later and is in the Windows 7 import allow-list. The transparent session helper (`src/divert/windows.rs`) adds `Win32_System_IO` (`OVERLAPPED`, `GetOverlappedResult` and `CancelIoEx` for the overlapped liveness pipe), `Win32_System_Pipes` (`GetNamedPipeServerProcessId`) and `Win32_System_SystemInformation` (`GetSystemDirectoryW`, the absolute path of `netsh.exe`); its new static imports `CreateEventW`, `CreateMutexW`, `GetNamedPipeServerProcessId` (Windows Vista and later) and `WaitForMultipleObjects` are in the Windows 7 import allow-list. The agent side of the helper (`src/transparent/helper/windows.rs`) adds `Win32_UI_Shell` (`ShellExecuteExW`, `SHELLEXECUTEINFOW` and the `SEE_MASK_*` flags) and uses `GetNamedPipeClientProcessId` from `Win32_System_Pipes` and `GetProcessId` from `Win32_System_Threading`; its new static imports `shell32.dll ShellExecuteExW`, `GetNamedPipeClientProcessId` (Windows Vista and later) and `GetProcessId` (Windows XP SP1 and later) are in the Windows 7 import allow-list. The availability check (`src/transparent/availability/windows.rs`) looks `RtlGetVersion` and `IsWow64Process2` (Windows 10 1511 and later) up at runtime, so neither is a static import. As a Windows dev-dependency for `tests/transparent_windows.rs` only, it adds `Win32_Security` (`GetTokenInformation` with `TokenElevation`, to require an elevated test process) and `Win32_System_Diagnostics_ToolHelp` (`CreateToolhelp32Snapshot`, `Process32FirstW` and `Process32NextW`, to find the helper process). Features do not change `Cargo.lock`. |
 | `tokio` | 1.54.1 | Async runtime | Features: `rt-multi-thread`, `net`, `io-util`, `macros`, `time`, `sync`, `process` (starting and watching the browser), `signal` (Ctrl+C and SIGTERM). Named pipes come from `net` on Windows. `signal` adds `signal-hook-registry` 1.4.8 and `errno` 0.3.14 to `Cargo.lock`, built on Unix only. |
 | `tokio-rustls` | 0.26.6 | Async TLS | Requires `rustls ^0.23.27`, compatible with 0.23.46. Its default features enable `rustls/tls12`, so it is used with `default-features = false, features = ["aws_lc_rs"]`. |
 | `h2` | 0.4.20 | HTTP/2 CONNECT, HPACK and flow control | MIT; declared Rust 1.63. Stable release; uses the existing Tokio runtime and rustls TLS stream. Push disabled; one initialization PING/PONG barrier, no recurring PING keepalive. |
@@ -616,11 +616,13 @@ Gateinto's helper and listener
 ([Evidence](design/transparent-session.md#evidence)). On 13cf1fe their
 Windows unit tests ran on `windows-latest` in CI, also under WOW64, and the
 `msi` jobs installed and removed the WinDivert files. The hosted runners are
-elevated, so nothing has run unelevated on Windows. The agent's Windows
-engine and the GUI's window code have no tests; CI only builds and lints
-them. Gateinto's helper has never opened a WinDivert handle, and the agent
-has never started it through `ShellExecuteExW`. Test and packaging status
-is in [verification.md](verification.md).
+elevated, so nothing has run unelevated on Windows. The GUI's window code
+has no tests; CI only builds and lints it. The agent's Windows engine is
+tested only by `tests/transparent_windows.rs`, whose elevated CI job
+`transparent-windows` has not run yet, so Gateinto's helper has never
+opened a WinDivert handle, and the agent has never started it through
+`ShellExecuteExW`. Test and packaging status is in
+[verification.md](verification.md).
 
 The gateway must accept `CONNECT` to IP literals. A transparently routed
 connection names its target by IPv4 address and port, never by host name,
@@ -633,7 +635,9 @@ Expected behaviour and status, from the design's [compatibility
 table](design/transparent-session.md#compatibility):
 
 - Windows Server 2022 and 2025, elevated, IPv4 TCP: routed, and untagged
-  traffic goes direct. Seen only in Experiment 2, with small samples.
+  traffic goes direct. Seen only in Experiment 2, with small samples. The
+  `transparent-windows` CI job checks it on `windows-latest` with
+  Gateinto's helper; it has not run yet.
 - Windows 10 1607 and later and Windows 11: as on Server. Needs
   verification.
 - Windows before 10 1607, the experimental Windows 7 build and ARM64:
@@ -724,7 +728,9 @@ Design-only, not exercised at all:
   the QR code with a phone, and the dialog on Windows 7.
 - Transparent sessions end to end: the helper with a WinDivert handle, its
   UAC prompt and a connection routed through the transparent listener, on
-  any Windows. See [Transparent sessions](#transparent-sessions).
+  any Windows. The `transparent-windows` CI job checks all but the UAC
+  prompt on an elevated `windows-latest` runner; it has not run yet. See
+  [Transparent sessions](#transparent-sessions).
 
 ## Open issues
 

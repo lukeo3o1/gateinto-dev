@@ -333,3 +333,26 @@ jobs:
           name: msi-logs-${{ matrix.arch }}
           path: ${{ runner.temp }}/msi/*.log
           if-no-files-found: ignore
+
+  transparent-windows:
+    name: transparent sessions (windows-latest, elevated)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: transparent-windows
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Fetch and verify WinDivert for the transparent session tests
+        run: .github/scripts/fetch-windivert.ps1 -Arch x64 -Output (Join-Path $env:RUNNER_TEMP 'windivert')
+      - name: Run the transparent session tests
+        run: cargo test --test transparent_windows --all-features --locked -- --ignored --test-threads=1 --nocapture
+        env:
+          GATEINTO_TEST_WINDIVERT_DIR: ${{ runner.temp }}\windivert

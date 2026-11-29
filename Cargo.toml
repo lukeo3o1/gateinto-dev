@@ -46,6 +46,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 tokio = { version = "1.54.1", features = ["test-util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp"] }
+
 [[example]]
 name = "test_upstream"
 test = true
