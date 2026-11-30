@@ -772,10 +772,15 @@ file (`%APPDATA%\Gateinto\gateinto.toml`) from a template with every setting
 commented out only when it does not exist. That component is permanent, its
 condition is evaluated only on first install, and it is never reinstalled
 while its `HKCU` marker exists, so by design the installer never overwrites or
-removes the file; this is not yet verified on Windows. Only
-`gateinto reset --purge-device-identity` deletes the key: it requires the SPKI
-prefix, stops the agent, reopens the named key with `NCryptOpenKey`, checks
-the SPKI again and deletes that handle with `NCryptDeleteKey`.
+removes the file. The CI MSI lifecycle test checks that the first install
+creates the file from the template and that repairs, a same-version major
+upgrade, two silent uninstalls and a reinstall keep an edited file. It does
+not check the marker or the condition directly, and an unedited file at
+uninstall, upgrades between two versions and interactive installs are not yet
+verified on Windows. Only `gateinto reset --purge-device-identity` deletes the
+key: it requires the SPKI prefix, stops the agent, reopens the named key with
+`NCryptOpenKey`, checks the SPKI again and deletes that handle with
+`NCryptDeleteKey`.
 
 ## Not implemented
 

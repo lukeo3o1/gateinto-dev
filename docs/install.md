@@ -153,8 +153,11 @@ It installs:
   yet. It is a template ([packaging/wix/gateinto.toml](../packaging/wix/gateinto.toml)) based on
   [config.example.toml](../config.example.toml) in which every setting is commented out, so
   it changes nothing until a line is uncommented: Gateinto behaves as with no config file.
-  The installer is designed never to overwrite an existing file and to keep it on uninstall
-  (see [Config file location](#config-file-location)); this is not yet verified on Windows;
+  The installer is designed never to overwrite an existing file and to keep it on uninstall. CI
+  checked that an edited file is kept across repairs, a same-version major upgrade, two silent
+  uninstalls and a reinstall; a file that exists before the first install, an uninstall of an
+  unedited file, upgrades between two versions and interactive installs are not yet verified on
+  Windows (see [Config file location](#config-file-location));
 - the uninstall entry under Settings → Apps → Installed apps, written by Windows Installer.
 
 The package creates no other shortcuts. Installing starts neither the GUI nor the agent, and does
@@ -305,16 +308,24 @@ absolute path. The installed handler and the autostart entry pass no `--config`,
 does the handler that `install.sh` registers on Linux, so this is where an installed Gateinto
 finds its gateways. On Linux nothing creates the file: `install.sh` writes no configuration, so
 create it yourself, for example from [config.example.toml](../config.example.toml), and restart
-the agent. On Windows, the installer creates this file from a
-template with every setting commented out, only if it does not exist yet, and records this in
-the value `ConfigTemplate` under `HKCU\Software\Gateinto\Installer`. The design intent, not yet verified on Windows,
-is that Windows Installer never overwrites or removes the file afterwards: a repair or an
-upgrade skips the template while that value exists, and an uninstall keeps both the file and the
-value. A deleted file therefore does not come back as the template, not even after an uninstall
-and a new install, unless the `ConfigTemplate` value is deleted too. Uncomment a setting, then restart the agent: it reads the file
-only when it starts. On Windows, `gateinto reset --purge-device-identity --purge-config`
-deletes the file (see [Purge](#purge-gateinto-reset---purge-device-identity)); on Linux `reset`
-deletes nothing (see [`reset` on Linux](#reset-on-linux)).
+the agent. On Windows, the installer creates this file from a template with every setting
+commented out, only if it does not exist yet, and records this in the value `ConfigTemplate`
+under `HKCU\Software\Gateinto\Installer`. The design intent is that Windows Installer never
+overwrites or removes the file afterwards: a repair or an upgrade skips the template while that
+value exists, and an uninstall keeps both the file and the value. A deleted file therefore does
+not come back as the template, not even after an uninstall and a new install, unless the
+`ConfigTemplate` value is deleted too. CI checked part of this on 48379fb (CI run 46252111394)
+with silent per-user installs of the x64 MSI and of the x86 MSI under WOW64: the first install
+created the file with the template's content, and an edited file was kept by `msiexec /fa`,
+`msiexec /f`, a same-version major upgrade to a second build and back, two uninstalls, a
+reinstall and another `msiexec /fa` (see [Verification](#verification)). Not yet verified on
+Windows: that the `ConfigTemplate` value is written and kept, that a file existing before the
+first install is left alone, that a deleted file is not recreated, that an uninstall keeps a
+file nobody edited, and upgrades between two versions or interactive installs. Uncomment a
+setting, then restart the agent: it reads the file only when it starts.
+On Windows, `gateinto reset --purge-device-identity --purge-config` deletes the file (see
+[Purge](#purge-gateinto-reset---purge-device-identity)); on Linux `reset` deletes nothing (see
+[`reset` on Linux](#reset-on-linux)).
 
 Gateways that the user approved from a `gateinto://` link are kept separately in the `gateways`
 folder next to the default config file, one file per gateway
@@ -447,7 +458,7 @@ msiexec /x gateinto.msi /qn
 | Running agent, its listeners, tunnels and sessions | closed (see below) |
 | Gateinto browser profiles in `%LOCALAPPDATA%\Gateinto\profiles` | deleted |
 | Device key | **kept** |
-| Config file(s), including `%APPDATA%\Gateinto\gateinto.toml`, also when the installer created it | **kept** (by design for the template, not yet verified on Windows) |
+| Config file(s), including `%APPDATA%\Gateinto\gateinto.toml`, also when the installer created it | **kept** (by design for the template; two silent uninstalls kept an edited template in CI on 48379fb, run 46252111394; an unedited one is not yet verified on Windows) |
 | The installer's `ConfigTemplate` marker in `HKCU\Software\Gateinto\Installer` | **kept** (by design, not yet verified on Windows) |
 | Gateways added from links, `%APPDATA%\Gateinto\gateways\*.toml` | **kept** |
 | The user's own Chrome and Edge profiles, other programs' keys | never touched |
