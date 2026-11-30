@@ -44,9 +44,9 @@ The config template is [gateinto.toml](gateinto.toml): [config.example.toml](../
 with every setting commented out, so it parses to the built-in defaults (a unit test in
 `src/config.rs` checks both). `AppSearch` sets `CONFIGEXISTS` when
 `%APPDATA%\Gateinto\gateinto.toml` exists, and the `ConfigTemplate` component's condition is
-`NOT CONFIGEXISTS`, so a file that exists at the first install is left alone. Of this design,
-the CI MSI lifecycle test checks that the first install creates the file with the template's
-content and that repairs (`msiexec /fa` and `msiexec /f`), a same-version major upgrade to a
+`NOT CONFIGEXISTS`, so a file that exists at the first install is left alone. The CI MSI
+lifecycle test checks part of this: that the first install creates the file with the template's
+text, and that repairs (`msiexec /fa` and `msiexec /f`), a same-version major upgrade to a
 second build and back, two silent uninstalls and a reinstall keep an edited file. Not yet
 verified on Windows: that a file existing at the first install is left alone, that the
 `ConfigTemplate` value is written and kept, the effect of the condition not being `Transitive`,
@@ -257,17 +257,18 @@ CI (`windows-latest`, Microsoft Software Key Storage Provider) builds an x64 MSI
 (the latter with the i686 debug build, run under WOW64), installs and uninstalls each silently,
 checks that the GUI and its Start Menu shortcut are installed and removed and that installing
 starts nothing, that uninstalling closes a running GUI (when the runner shows its window) and
-removes only the GUI's own `Gateinto App` sign-in value, and checks that the SPKI survives a reinstall and changes only after a
-purge. It also checks that the config template is created on first install and that an edited
-template is preserved across repair, a same-version major upgrade, uninstall and reinstall. The
-CI `msi` job checks that the WinDivert files are absent by default, match the pinned digests
-when installed, survive repair and a same-version major upgrade, and are removed by feature
-removal and uninstall. It checks that feature removal stops a running agent and leaves the main
-application installed. Testing file removal while the elevated helper is running requires a
-Windows test with an active transparent session. The following also need manual testing: opening
-the GUI from the shortcut, closing the GUI during an interactive uninstall or an upgrade,
-keeping `Gateinto App` across an upgrade between two versions, TPM keys, interactive
-install, the Windows 10/11 matrix, the x86 MSI on real 32-bit Windows (it is untested on Windows
-7, where the i686 executable does not start) and clicking a real `gateinto://` link.
+removes only the GUI's own `Gateinto App` sign-in value, and checks that the SPKI survives a
+reinstall and changes only after a purge. It also checks that the config template is created on
+first install and that an edited template is preserved across repair, a same-version major
+upgrade, uninstall and reinstall. The CI `msi` job checks that the WinDivert files are absent
+by default, match the pinned digests when installed, survive repair and a same-version major
+upgrade, and are removed by feature removal and uninstall. It checks that feature removal stops
+a running agent and leaves the main application installed. Testing file removal while the
+elevated helper is running requires a Windows test with an active transparent session. The
+following also need manual testing: opening the GUI from the shortcut, closing the GUI during
+an interactive uninstall or an upgrade, keeping `Gateinto App` across an upgrade between two
+versions, TPM keys, interactive install, the Windows 10/11 matrix, the x86 MSI on real 32-bit
+Windows (it is untested on Windows 7, where the i686 executable does not start) and clicking a
+real `gateinto://` link.
 
 No WinGet package exists, so `winget install` does not install Gateinto.

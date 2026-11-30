@@ -39,18 +39,20 @@ job), is implemented and passed on 48379fb (PR #118, CI run 46252111394) on
 Windows Server 2025 x64: an elevated agent started the helper through
 `ShellExecuteExW` with `runas`, the helper opened a WinDivert handle and
 added and deleted its firewall rule, and tagged TCP connections were routed
-through the transparent listener and the session's proxy. It is the only
-test of the agent's Windows engine; the GUI's window code has no tests of
-its own, and CI builds and lints both. The design rests on premises that are
-verified only in part: the evidence is two experiments on GitHub-hosted
-Windows Server images ([Evidence](#evidence)), a CI unit test for one
-premise and that run of the integration test for some others, all on
-elevated Windows Server. Nothing has been tried on a client edition of
-Windows, unelevated, over IPv6, or next to a VPN or antivirus product. Those
-premises are listed under [Needs verification](#needs-verification), which
-says what the integration test showed. Names marked *(proposed)* do not
-exist in the code yet; every other name refers to the code at the time of
-writing.
+through the transparent listener and the session's proxy. On ddc4cb5 (CI
+run 46460713505) it passed there again as the x64 build and, for the first
+time, as the i686 build under WOW64, with the x86 WinDivert files; no
+32-bit Windows has run it. It is the only test of the agent's Windows
+engine; the GUI's window code has no tests of its own, and CI builds and
+lints both. The design rests on premises that are verified only in part:
+the evidence is two experiments on GitHub-hosted Windows Server images
+([Evidence](#evidence)), a CI unit test for one premise and those runs of
+the integration test for some others, all on elevated Windows Server.
+Nothing has been tried on a client edition of Windows, unelevated, over
+IPv6, or next to a VPN or antivirus product. Those premises are listed
+under [Needs verification](#needs-verification), which says what the
+integration test showed. Names marked *(proposed)* do not exist in the
+code yet; every other name refers to the code at the time of writing.
 
 ## Summary
 
@@ -394,7 +396,9 @@ opt-in per agent-hosted browser or terminal session.**
 - WinDivert ships x86 and x64 builds only. Gateinto has no ARM64 build; the
   x64 build under ARM64 emulation cannot load an x64 driver.
 - The i686 build under WOW64 needs the x86 `WinDivert.dll` with the 64-bit
-  driver; see [Needs verification](#needs-verification).
+  driver; the CI integration test passed with them on Windows Server 2025
+  x64 (see [Needs verification](#needs-verification)). On a 32-bit Windows
+  the x86 DLL loads `WinDivert32.sys` instead; that is untested.
 - Only session kinds that already own a job: agent browser sessions
   (`Agent::start`) and agent terminal sessions (`Agent::terminal`).
   A transparent browser session has no job fallback: if `browser_job()`
@@ -1777,7 +1781,8 @@ Nothing here has been verified on client Windows.
 | Windows 10 1607 and later, Windows 11 | As on Server | Needs verification |
 | Windows before 10 1607, experimental Windows 7 build | Unavailable, `status` says why | Expected by design |
 | ARM64 | Unavailable | Expected by design |
-| i686 build under WOW64 | x86 DLL with the 64-bit driver | Needs verification |
+| i686 build under WOW64 | x86 DLL with the 64-bit driver | The CI integration test, on Server 2025 x64 only |
+| i686 build on 32-bit Windows | x86 DLL with `WinDivert32.sys` | Needs verification |
 | curl, git, pip and other programs that honour the proxy variables, in a transparent terminal | Through the session's loopback proxy with host names, as today | Expected, needs verification |
 | Java, Node.js, `ssh`, PowerShell 5.1, `winget` in a transparent terminal | TCP routed by IP literal, also from dual-stack IPv6 sockets carrying IPv4 | Needs verification |
 | Chrome and Edge in a transparent browser session | Through `--proxy-server` as today; connections that bypass it are routed if the tag reaches processes in Chrome's own nested sandbox jobs | Needs verification |
@@ -2251,7 +2256,11 @@ prints the firewall's current profile and the upload test the adapters'
 large send offload state, because the firewall and offload premises are
 exercised only where those are on. In that run the firewall was on in the
 Public profile with its default `BlockInbound` policy, and large send
-offload (v2) for IPv4 was enabled on the runner's adapters.
+offload (v2) for IPv4 was enabled on the runner's adapters. On ddc4cb5 (CI
+run 46460713505) the job ran them twice on the same runner image, as the
+x64 build and as the i686 build under WOW64. Each run passed all of them;
+in each the helper ended with exit code 0, 5.1 s after the agent ended, and
+the firewall profile and offload state printed were the same as above.
 
 **(d) Type-check only from Linux:** the Windows-only code (job tag, helper,
 WinDivert binding, firewall, `ShellExecuteExW`) with the recipe in
@@ -2368,12 +2377,12 @@ code to pass it, then a refactor.
 3. **WinDivert runtime binding, engine loop, `divert` helper subcommand,
    liveness pipe and firewall rule** (implemented; the Windows part's unit
    tests ran on `windows-latest` in CI, also under WOW64, and step 7 opened
-   WinDivert on an elevated x64 runner). Argument validation, the pipe
-   protocol with `SECURITY_IDENTIFICATION`, digest check with held handles,
-   `LoadLibraryExW`, `WinDivertOpen`, the driver version check, the
-   machine-wide mutex, the grace period, counters on the pipe, and the
-   `netsh` command lines with the delete, add and final delete of the rule.
-   The new imports (`CreateEventW`, `CreateMutexW`,
+   WinDivert on an elevated x64 runner, also as the i686 build under WOW64).
+   Argument validation, the pipe protocol with `SECURITY_IDENTIFICATION`,
+   digest check with held handles, `LoadLibraryExW`, `WinDivertOpen`, the
+   driver version check, the machine-wide mutex, the grace period, counters
+   on the pipe, and the `netsh` command lines with the delete, add and final
+   delete of the rule. The new imports (`CreateEventW`, `CreateMutexW`,
    `GetNamedPipeServerProcessId`, `WaitForMultipleObjects`) are in the
    Windows 7 import allow-list.
 4. **Session adoption and the transparent listener** (implemented as parts
@@ -2418,7 +2427,8 @@ code to pass it, then a refactor.
 7. **Windows CI integration test** on an elevated runner (implemented as
    `tests/transparent_windows.rs` and the `transparent-windows` CI job,
    which passed on 48379fb, CI run 46252111394, on Windows Server 2025
-   x64).
+   x64, and on ddc4cb5, CI run 46460713505, there again and as the i686
+   build under WOW64).
 
 ## Needs verification
 
@@ -2428,6 +2438,10 @@ is named; the items marked "no fallback" would need a design change if they
 fail. Results go to `docs/verification.md`. The CI integration test passed
 on 48379fb (CI run 46252111394) on Windows Server 2025 x64, from an elevated
 agent, with the pinned x64 WinDivert files; what it showed holds only there.
+On ddc4cb5 (CI run 46460713505) it passed there again, as the x64 build and
+as the i686 build under WOW64 with the pinned x86 WinDivert files, and in
+both of those runs it showed what the items below say, with the same counts
+where an item gives them.
 
 - An unelevated process can set the job's net rate control tag (CI runners
   are elevated). No fallback: if it cannot, the helper would have to tag
@@ -2493,7 +2507,21 @@ agent, with the pinned x64 WinDivert files; what it showed holds only there.
   adapters and no packet was dropped as malformed; the test cannot show
   whether the captured packets were large segments.
 - The i686 build under WOW64 with the x86 `WinDivert.dll` and the 64-bit
-  driver.
+  driver. Checked by the CI integration test on ddc4cb5 (CI run
+  46460713505) on a GitHub-hosted Windows Server 2025 x64 runner, elevated:
+  the i686 test binary, which starts the `gateinto.exe` of the same build,
+  passed all nine tests with the pinned x86 files, as the x64 build did in
+  the same run. The helper checks the x86 `WinDivert.dll`, `WinDivert32.sys`
+  and `WinDivert64.sys` against its pinned digests; the runner's 64-bit
+  kernel can load only `WinDivert64.sys`, and the log does not name the
+  driver that was loaded. The counters were close to those of the x64 run:
+  38544 packets captured for the 16 MiB upload against 38589, and for the
+  routed connection 15 captured, 8 reflected and 7 restored in both. On
+  d269cb2 (CI run 46462935008) the i686 build passed all nine tests again on
+  that runner image, with 40507 packets captured for the upload and the same
+  counts for the routed connection; that makes two runs, both on
+  GitHub-hosted runners. A 32-bit Windows, where the x86 DLL loads
+  `WinDivert32.sys`, is untested.
 - The pipe DACL when UAC is answered with a different administrator
   account.
 - The unelevated agent can wait on and query the exit code of the elevated
@@ -2535,14 +2563,22 @@ agent, with the pinned x64 WinDivert files; what it showed holds only there.
   CI integration test records which exit code the helper ends with after the
   agent ends and accepts either. In its one run on 48379fb the code was 0,
   5.1 s after the agent ended, so in that run `WinDivertShutdown` woke the
-  receive; one run is an observation, not a check.
+  receive; one run is an observation, not a check. On ddc4cb5 the code was
+  0 again, 5.1 s after the agent ended, in the x64 and in the i686 run.
 - The 32-bit build starts the `netsh.exe` that `GetSystemDirectoryW` names,
   `C:\Windows\System32`; under WOW64 the file system redirector runs
   `C:\Windows\SysWOW64\netsh.exe` instead. The rules live in the firewall
   service, not in the process, so the 32-bit `netsh` is expected to manage
   them and `Sysnative` should not be needed. If its `advfirewall` context
   fails, the helper would start `%windir%\Sysnative\netsh.exe` when
-  `IsWow64Process` says it runs under WOW64.
+  `IsWow64Process` says it runs under WOW64. Checked by the CI integration
+  test for the i686 build under WOW64 on ddc4cb5 (CI run 46460713505),
+  whose test process is 32-bit too and also starts `netsh` from `System32`:
+  the rule was listed with the listener port while the helper ran and was
+  gone after it ended, and a further `delete rule` exited non-zero, so
+  `Sysnative` was not needed there. The log does not show which `netsh.exe`
+  image ran; that it was the 32-bit one follows from the redirector, which
+  neither the helper nor the test turns off.
 - A firewall rule whose program is a `\\?\X:\` path matches the running
   image; the image path comes from `GetModuleFileNameW`, which returns that
   form when the helper was started through it.

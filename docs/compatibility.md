@@ -166,11 +166,15 @@ What is verified:
   the static C runtime check before packaging.
 - The CI job passed on `f4661ea` (run 41111115882). The release workflow has
   not run these steps yet.
+- The `transparent-windows` CI job also runs the transparent session tests as
+  the i686 build under WOW64, with the x86 WinDivert files; that run passed on
+  ddc4cb5 (run 46460713505). See [Transparent sessions](#transparent-sessions).
 
 Not verified: running on a real 32-bit Windows 10 installation, a TPM key from a
-32-bit process, and Chrome or Edge launched by a 32-bit agent. The x86 MSI is
-installed only under WOW64 in CI (`ci.yml` `msi`, x86 run, with the i686 debug
-build) and is untested on Windows 7.
+32-bit process, Chrome or Edge launched by a 32-bit agent, and transparent
+sessions on 32-bit Windows. The x86 MSI is installed only under WOW64 in CI
+(`ci.yml` `msi`, x86 run, with the i686 debug build) and is untested on
+Windows 7.
 
 `aws-lc-sys` 0.46.0 compiles the `generated-src/win-x86/*.asm` sources with
 NASM (`-f win32`). Its prebuilt NASM objects exist only for `x86_64`
@@ -622,10 +626,12 @@ pinned x64 WinDivert files: an elevated agent started Gateinto's helper
 through `ShellExecuteExW` with `runas`, the helper opened a WinDivert handle
 and added and deleted its firewall rule, and the tagged TCP connections of
 transparent terminal sessions were routed through the transparent listener
-to an in-process gateway on loopback. The hosted runners are elevated, so
-nothing has run unelevated on Windows and the UAC prompt is untested. The
-GUI's window code has no tests; CI only builds and lints it. Test and
-packaging status is in [verification.md](verification.md).
+to an in-process gateway on loopback. On ddc4cb5 (CI run 46460713505) it
+passed there again, for x64 and for the i686 build under WOW64 with the
+pinned x86 WinDivert files. The hosted runners are elevated, so nothing has
+run unelevated on Windows and the UAC prompt is untested. The GUI's window
+code has no tests; CI only builds and lints it. Test and packaging status
+is in [verification.md](verification.md).
 
 The gateway must accept `CONNECT` to IP literals. A transparently routed
 connection names its target by IPv4 address and port, never by host name,
@@ -640,13 +646,15 @@ table](design/transparent-session.md#compatibility):
 - Windows Server 2022 and 2025, elevated, IPv4 TCP: routed, and untagged
   traffic goes direct. Seen in Experiment 2, with small samples, and with
   Gateinto's helper only on Windows Server 2025 x64, where the
-  `transparent-windows` CI job passed on 48379fb.
+  `transparent-windows` CI job passed on 48379fb and on ddc4cb5.
 - Windows 10 1607 and later and Windows 11: as on Server. Needs
   verification.
 - Windows before 10 1607, the experimental Windows 7 build and ARM64:
   unavailable, and `gateinto status` says why. Expected by design.
-- The i686 build under WOW64, with the x86 DLL and the 64-bit driver: needs
-  verification.
+- The i686 build under WOW64, with the x86 DLL and the 64-bit driver: as for
+  x64. Seen only on Windows Server 2025 x64, elevated, where the x86 run of
+  the `transparent-windows` CI job passed on ddc4cb5. On a 32-bit Windows the
+  x86 DLL loads `WinDivert32.sys` instead; that needs verification.
 - In a transparent terminal, programs that honour the proxy variables, such
   as curl, git and pip, keep using the session's loopback proxy with host
   names; Java, Node.js, `ssh`, PowerShell 5.1 and `winget` are routed by IP
@@ -730,12 +738,13 @@ Design-only, not exercised at all:
   through `ShellExecuteExW` with the default browser, "Copy link", scanning
   the QR code with a phone, and the dialog on Windows 7.
 - Transparent sessions with an unelevated agent and its UAC prompt, on
-  client editions of Windows, as an i686 build under WOW64, with "block all
-  incoming connections", on IPv6-capable networks, against the production
-  gateway and with browsers. The `transparent-windows` CI job ran
-  transparent terminal sessions only from an elevated agent on Windows
-  Server 2025 x64, against an in-process gateway on loopback, and passed
-  there on 48379fb. See [Transparent sessions](#transparent-sessions).
+  client editions of Windows, on 32-bit Windows, with "block all incoming
+  connections", on IPv6-capable networks, against the production gateway and
+  with browsers. The `transparent-windows` CI job ran transparent terminal
+  sessions only from an elevated agent on Windows Server 2025 x64, against an
+  in-process gateway on loopback, and passed there on 48379fb and on
+  ddc4cb5, where it also ran as the i686 build under WOW64. See
+  [Transparent sessions](#transparent-sessions).
 
 ## Open issues
 

@@ -322,8 +322,8 @@ reinstall and another `msiexec /fa` (see [Verification](#verification)). Not yet
 Windows: that the `ConfigTemplate` value is written and kept, that a file existing before the
 first install is left alone, that a deleted file is not recreated, that an uninstall keeps a
 file nobody edited, and upgrades between two versions or interactive installs. Uncomment a
-setting, then restart the agent: it reads the file only when it starts.
-On Windows, `gateinto reset --purge-device-identity --purge-config` deletes the file (see
+setting, then restart the agent: it reads the file only when it starts. On Windows,
+`gateinto reset --purge-device-identity --purge-config` deletes the file (see
 [Purge](#purge-gateinto-reset---purge-device-identity)); on Linux `reset` deletes nothing (see
 [`reset` on Linux](#reset-on-linux)).
 
@@ -877,13 +877,15 @@ following with the Microsoft Software Key Storage Provider (the runners have no 
 - `reset` refuses a wrong prefix and a missing confirmation, deletes the key with the right
   prefix, keeps the handler, and the next `setup` creates a different SPKI;
 - the script also checks the config template: the first install creates
-  `%APPDATA%\Gateinto\gateinto.toml` with exactly the template's content; the file is then
-  edited with its write time set back to its creation time, and a forced repair (`msiexec /fa`),
-  a default repair (`msiexec /f`), a same-version major upgrade to a second build and back, both
-  uninstalls, the reinstall and another `msiexec /fa` keep the edited content. These checks
-  passed for x64 and for x86 under WOW64 on 48379fb (CI run 46252111394). A unit test checks
-  that the template parses to the built-in defaults and comments out every setting of
-  `config.example.toml`.
+  `%APPDATA%\Gateinto\gateinto.toml` with the template's text: `Get-Content -Raw` decodes both
+  files and drops a byte order mark, and `-cne` is case-sensitive but culture-aware, not
+  ordinal; the file is then edited with its write time set back to its creation time, and a
+  forced repair (`msiexec /fa`), a default repair (`msiexec /f`), a same-version major upgrade
+  to a second build and back, both uninstalls, the reinstall and another `msiexec /fa` keep the
+  edited content. These checks passed for x64 and for x86 under WOW64 on 48379fb
+  (CI run 46252111394), when the comparison ignored case, and with the case-sensitive comparison
+  on 058acea (CI run 46456492943). A unit test checks that the template parses to the built-in
+  defaults and comments out every setting of `config.example.toml`.
 
 For manual testing, CI runs on a push to `master` and on pull requests, unless they change only
 Markdown or `docs/` files other than `README.md` and `docs/quickstart.md`; when the x64

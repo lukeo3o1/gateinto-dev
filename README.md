@@ -401,11 +401,11 @@ share only the device key.
 ### Transparent sessions from the command line
 
 Windows only and pre-release. CI has run transparent terminal sessions only
-on Windows Server 2025 x64, from an elevated agent and against a test
-gateway; unelevated use with its administrator approval prompt, client
-editions of Windows, the production gateway and transparent browser
-sessions are not yet verified (see
-[docs/verification.md](docs/verification.md) and
+on Windows Server 2025 x64, as the x64 build and as the i686 build under
+WOW64, from an elevated agent and against a test gateway; unelevated use
+with its administrator approval prompt, client editions of Windows, 32-bit
+Windows, the production gateway and transparent browser sessions are not
+yet verified (see [docs/verification.md](docs/verification.md) and
 [the design](docs/design/transparent-session.md)). Transparent sessions
 need the WinDivert files next to `gateinto.exe`, which the release MSI
 installs only with `TRANSPARENT=1` (see
