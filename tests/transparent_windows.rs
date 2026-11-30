@@ -46,6 +46,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const WINDIVERT_DIR: &str = "GATEINTO_TEST_WINDIVERT_DIR";
+const WINDIVERT_ARCH: &str = if cfg!(target_arch = "x86") {
+    "x86"
+} else {
+    "x64"
+};
 const TARGET: &str = "192.0.2.1:443";
 const UDP_TARGET: &str = "192.0.2.1:9";
 const CLIENT: &str = "client";
@@ -562,8 +567,8 @@ fn installed() -> &'static Path {
         let source = std::env::var_os(WINDIVERT_DIR).unwrap_or_else(|| {
             panic!(
                 "{WINDIVERT_DIR} is not set; fetch the pinned WinDivert files with \
-                 `.github/scripts/fetch-windivert.ps1 -Arch x64 -Output <dir>` and set it to that \
-                 directory"
+                 `.github/scripts/fetch-windivert.ps1 -Arch {WINDIVERT_ARCH} -Output <dir>` and set \
+                 it to that directory"
             )
         });
         let engine = base().join("engine");

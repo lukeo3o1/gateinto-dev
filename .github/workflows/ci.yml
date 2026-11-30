@@ -335,9 +335,20 @@ jobs:
           if-no-files-found: ignore
 
   transparent-windows:
-    name: transparent sessions (windows-latest, elevated)
+    name: transparent sessions (windows-latest${{ matrix.arch == 'x86' && ', x86 under WOW64' || '' }}, elevated)
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            cache: transparent-windows
+            test: cargo test
+          - arch: x86
+            target: i686-pc-windows-msvc
+            cache: transparent-windows-i686
+            test: cargo test --target i686-pc-windows-msvc
     defaults:
       run:
         shell: pwsh
@@ -346,13 +357,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: transparent-windows
+          shared-key: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Install NASM ${{ env.NASM_VERSION }}
+        if: matrix.arch == 'x86'
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
+        with:
+          version: ${{ env.NASM_VERSION }}
       - name: Fetch and verify WinDivert for the transparent session tests
-        run: .github/scripts/fetch-windivert.ps1 -Arch x64 -Output (Join-Path $env:RUNNER_TEMP 'windivert')
+        run: .github/scripts/fetch-windivert.ps1 -Arch ${{ matrix.arch }} -Output (Join-Path $env:RUNNER_TEMP 'windivert')
       - name: Run the transparent session tests
-        run: cargo test --test transparent_windows --all-features --locked -- --ignored --test-threads=1 --nocapture
+        run: ${{ matrix.test }} --test transparent_windows --all-features --locked -- --ignored --test-threads=1 --nocapture
         env:
           GATEINTO_TEST_WINDIVERT_DIR: ${{ runner.temp }}\windivert

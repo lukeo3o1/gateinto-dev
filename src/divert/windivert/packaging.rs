@@ -342,3 +342,37 @@ fn ci_tests_both_msi_builds_with_the_pinned_windivert_files() {
     }
     assert!(msi.contains("-WinDivertArch $env:MSI_ARCH"));
 }
+
+#[test]
+fn ci_runs_the_transparent_session_tests_for_each_arch_with_its_windivert_files() {
+    let ci = CI.replace("\r\n", "\n");
+    let (_, job) = ci.split_once("\n  transparent-windows:\n").unwrap();
+    let job = job.split("\n\n  ").next().unwrap();
+    let (matrix, steps) = job.split_once("\n    steps:\n").unwrap();
+    assert_eq!(matrix.matches("- arch: ").count(), ARCHES.len(), "{matrix}");
+    for (arch, _) in ARCHES {
+        assert!(matrix.contains(&format!("- arch: {arch}\n")), "{matrix}");
+    }
+    let (_, x86) = matrix.split_once("- arch: x86\n").unwrap();
+    let x86 = x86.split("- arch: ").next().unwrap();
+    assert!(x86.contains("target: i686-pc-windows-msvc\n"), "{x86}");
+    assert!(x86.contains("--target i686-pc-windows-msvc\n"), "{x86}");
+    assert!(steps.contains("targets: ${{ matrix.target }}\n"), "{steps}");
+    assert!(
+        steps.contains("if: matrix.arch == 'x86'\n        uses: ilammy/setup-nasm@"),
+        "{steps}"
+    );
+    let fetched = steps
+        .find(".github/scripts/fetch-windivert.ps1 -Arch ${{ matrix.arch }} ")
+        .unwrap();
+    let tested = steps
+        .find("run: ${{ matrix.test }} --test transparent_windows ")
+        .unwrap();
+    assert!(fetched < tested);
+    let test = &steps[tested..];
+    assert!(
+        test.lines().next().unwrap().contains(" -- --ignored "),
+        "{test}"
+    );
+    assert!(test.contains("GATEINTO_TEST_WINDIVERT_DIR: "), "{test}");
+}
