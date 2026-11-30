@@ -153,7 +153,7 @@ function Assert-AgentStopped([System.Diagnostics.Process] $Agent, [string] $Log)
 
 function Assert-ConfigIs([string] $Expected, [string] $When) {
   if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) { throw "$configFile is missing $When" }
-  if ((Get-Content -Raw -LiteralPath $configFile) -ne $Expected) { throw "$configFile changed $When" }
+  if ((Get-Content -Raw -LiteralPath $configFile) -cne $Expected) { throw "$configFile changed $When" }
 }
 
 function Get-UninstallEntries {
