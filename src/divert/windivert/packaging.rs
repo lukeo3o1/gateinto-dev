@@ -353,6 +353,19 @@ fn ci_runs_the_transparent_session_tests_for_each_arch_with_its_windivert_files(
     for (arch, _) in ARCHES {
         assert!(matrix.contains(&format!("- arch: {arch}\n")), "{matrix}");
     }
+    assert!(
+        matrix.contains(
+            "name: transparent sessions (windows-latest${{ matrix.arch == 'x86' && ', x86 \
+             under WOW64' || '' }}, elevated)\n"
+        ),
+        "{matrix}"
+    );
+    let (_, x64) = matrix.split_once("- arch: x64\n").unwrap();
+    let x64 = x64.split("- arch: ").next().unwrap();
+    assert!(
+        x64.contains("test: cargo test\n") && !x64.contains("target:"),
+        "{x64}"
+    );
     let (_, x86) = matrix.split_once("- arch: x86\n").unwrap();
     let x86 = x86.split("- arch: ").next().unwrap();
     assert!(x86.contains("target: i686-pc-windows-msvc\n"), "{x86}");
