@@ -120,12 +120,35 @@ function Add-ProbeRule {
     Add-DnsClientNrptRule -Namespace $Name -NameServers $ResponderAddress -Comment $Comment
 }
 
+function Set-BatchLogon([string] $Value, [string] $Dir, [string] $Tag) {
+    $config = Join-Path $Dir "rights-$Tag.inf"
+    Set-Content -LiteralPath $config -Encoding Unicode -Value @(
+        '[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', "SeBatchLogonRight = $Value"
+    )
+    Invoke-Bounded 'secedit.exe' @('/configure', '/db', (Join-Path $Dir "rights-$Tag.sdb"), '/cfg', $config, '/areas', 'USER_RIGHTS', '/quiet') 60
+}
+
+function Grant-BatchLogon([string] $User, [string] $Dir) {
+    $sid = (Get-LocalUser -Name $User).SID.Value
+    $export = Join-Path $Dir 'rights-export.inf'
+    $result = [ordered] @{ export = Invoke-Bounded 'secedit.exe' @('/export', '/cfg', $export, '/areas', 'USER_RIGHTS') 60 }
+    if (-not (Test-Path -LiteralPath $export)) { throw 'secedit export wrote no file' }
+    $line = @(Get-Content -LiteralPath $export | Where-Object { $_ -match '^\s*SeBatchLogonRight\s*=' }) | Select-Object -First 1
+    $original = if ($line) { ($line -split '=', 2)[1].Trim() } else { '' }
+    $script:Handoff.BatchOriginal = $original
+    $script:Handoff.BatchDir = $Dir
+    $result.original = $original
+    $result.configure = Set-BatchLogon ((@($original -split ',' | Where-Object { $_.Trim() }) + "*$sid") -join ',') $Dir 'grant'
+    $result
+}
+
 function Remove-HandoffState {
     $state = $script:Handoff
     if (-not $state) { return }
-    if ($state.Task) {
-        $null = Invoke-Bounded 'schtasks.exe' @('/end', '/tn', $state.Task) 30
-        $null = Invoke-Bounded 'schtasks.exe' @('/delete', '/tn', $state.Task, '/f') 30
+    foreach ($task in @($state.Task, $state.ReceiverTask)) {
+        if (-not $task) { continue }
+        $null = Invoke-Bounded 'schtasks.exe' @('/end', '/tn', $task) 30
+        $null = Invoke-Bounded 'schtasks.exe' @('/delete', '/tn', $task, '/f') 30
     }
     foreach ($process in $state.Processes) {
         if (-not $process.HasExited) { try { Stop-Process -Id $process.Id -Force } catch { } }
@@ -135,17 +158,30 @@ function Remove-HandoffState {
             try { Stop-Process -Id $_.ProcessId -Force } catch { }
         }
     }
+    if ($state.Contains('BatchOriginal')) {
+        $revert = Set-BatchLogon $state.BatchOriginal $state.BatchDir 'revert'
+        if ($revert.exit_code -ne 0) { Write-Warning "revert SeBatchLogonRight: $($revert.stdout) $($revert.stderr)" }
+    }
     if ($state.User) {
         $account = Get-LocalUser -Name $state.User -ErrorAction SilentlyContinue
         if ($account) {
             Remove-LocalUser -Name $state.User
-            Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $account.SID.Value } | ForEach-Object {
-                try { Remove-CimInstance -InputObject $_ } catch { Write-Warning "remove profile $($_.LocalPath): $_" }
+            foreach ($userProfile in @(Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $account.SID.Value })) {
+                try {
+                    Remove-CimInstance -InputObject $userProfile
+                } catch {
+                    Start-Sleep -Seconds 2
+                    try { Remove-CimInstance -InputObject $userProfile } catch { Write-Warning "remove profile $($userProfile.LocalPath): $_" }
+                }
             }
         }
     }
     if ($state.Dir -and (Test-Path -LiteralPath $state.Dir)) { Remove-Item -LiteralPath $state.Dir -Recurse -Force }
     $script:Handoff = $null
+}
+
+function Format-ExitCode($Process) {
+    try { if ($Process.HasExited) { '0x{0:X8}' -f $Process.ExitCode } else { 'running' } } catch { "unknown: $_" }
 }
 
 function Wait-LogEvent([string] $Path, [string] $EventName, [int] $Seconds) {
@@ -671,7 +707,8 @@ try {
     Invoke-Case 'socket-handoff' 180 {
         param($d)
         $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
-        $script:Handoff = [ordered] @{ Dir = $null; Task = $null; User = $null; Processes = [System.Collections.Generic.List[object]]::new() }
+        $script:Handoff = [ordered] @{ Dir = $null; Task = $null; ReceiverTask = $null; User = $null; Processes = [System.Collections.Generic.List[object]]::new() }
+        $d.runner_session_id = (Get-Process -Id $PID).SessionId
         $dir = Join-Path $env:SystemDrive "gateinto-handoff-$suffix"
         $null = New-Item -ItemType Directory -Path $dir
         $script:Handoff.Dir = $dir
@@ -686,7 +723,18 @@ try {
         try {
             $null = New-LocalUser -Name $user -Password $secret -AccountNeverExpires -PasswordNeverExpires -Description 'Gateinto socket hand-off probe'
             $script:Handoff.User = $user
-            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+            $isUser = try { [bool] @(Get-LocalGroupMember -SID 'S-1-5-32-545' -ErrorAction Stop | Where-Object { $_.Name -like "*\$user" }).Count } catch { $false }
+            if ($isUser) {
+                $d.users_membership = 'existing'
+            } else {
+                try {
+                    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+                    $d.users_membership = 'added'
+                } catch {
+                    if ("$_" -notmatch 'already a member') { throw }
+                    $d.users_membership = 'existing'
+                }
+            }
         } catch {
             $d.user_error = "$_"
             return 'INCONCLUSIVE_USER'
@@ -696,20 +744,42 @@ try {
         $d.icacls = Invoke-Bounded 'icacls.exe' @($dir, '/grant', "${user}:(OI)(CI)M", '/grant', '*S-1-5-18:(OI)(CI)F') 30
         $d.seclogon = "$((Get-Service seclogon).Status)"
 
+        $receiverArguments = @($probeScript, 'receiver', '--dir', $dir)
+        $started = $null
         try {
             $credential = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
-            $receiver = Start-Process -FilePath $Python -ArgumentList @($probeScript, 'receiver', '--dir', $dir) -Credential $credential -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+            $receiver = Start-Process -FilePath $Python -ArgumentList $receiverArguments -Credential $credential -WorkingDirectory $dir -WindowStyle Hidden -PassThru
             $script:Handoff.Processes.Add($receiver)
+            $started = Wait-LogEvent $receiverLog 'started' 20
+            if (-not $started) {
+                $d.start_process_exit_code = Format-ExitCode $receiver
+                if (-not $receiver.HasExited) { Stop-Process -Id $receiver.Id -Force }
+            }
         } catch {
-            $d.receiver_start_error = "$_"
-            return 'INCONCLUSIVE_RECEIVER_START'
+            $d.start_process_error = "$_"
         }
-        $started = Wait-LogEvent $receiverLog 'started' 20
-        if (-not $started -or -not (Test-Path -LiteralPath (Join-Path $dir 'receiver.pid'))) {
-            $d.receiver_exited = $receiver.HasExited
-            $d.receiver_exit_code = try { if ($receiver.HasExited) { $receiver.ExitCode } else { $null } } catch { "unknown: $_" }
-            $d.receiver_log = @(Read-JsonLines $receiverLog)
-            return 'INCONCLUSIVE_RECEIVER_START'
+        if ($started) {
+            $d.receiver_path = 'start-process'
+        } else {
+            try {
+                $d.batch_logon = Grant-BatchLogon $user $dir
+                $receiverTask = "GateintoHandoffReceiver-$suffix"
+                $script:Handoff.ReceiverTask = $receiverTask
+                $receiverCommand = "`"$Python`" `"$probeScript`" receiver --dir `"$dir`""
+                $d.receiver_task_create = Invoke-Bounded 'schtasks.exe' @('/create', '/tn', $receiverTask, '/ru', "$env:COMPUTERNAME\$user", '/rp', $password, '/sc', 'once', '/st', '23:59', '/tr', $receiverCommand, '/f') 30
+                if ($d.receiver_task_create.exit_code -eq 0) {
+                    $d.receiver_task_run = Invoke-Bounded 'schtasks.exe' @('/run', '/tn', $receiverTask) 30
+                    $started = Wait-LogEvent $receiverLog 'started' 20
+                    if (-not $started) { $d.receiver_task_query = Invoke-Bounded 'schtasks.exe' @('/query', '/tn', $receiverTask, '/v', '/fo', 'list') 30 }
+                }
+            } catch {
+                $d.receiver_task_error = "$_"
+            }
+            if (-not $started) {
+                $d.receiver_log = @(Read-JsonLines $receiverLog)
+                return 'INCONCLUSIVE_RECEIVER_START'
+            }
+            $d.receiver_path = 'scheduled-task'
         }
         $d.receiver_integrity = $started.integrity
         $d.receiver_whoami = $started.whoami
@@ -759,6 +829,7 @@ try {
         $d.sender_log = @(Read-JsonLines $senderLog | ForEach-Object { $_.Remove('whoami'); $_ })
         $mode = if ($result) { $result.mode } else { $null }
         $d.receiver_mode = $mode
+        if ($d.receiver_path -eq 'start-process') { $d.receiver_exit_code = Format-ExitCode $receiver }
         if ($d.Contains('client_received') -and $d.client_received -eq 'pong' -and $mode -eq 'iocp') { 'HANDOFF_OK_IOCP' }
         elseif ($d.Contains('client_received') -and $d.client_received -eq 'pong' -and $mode -eq 'blocking') { 'HANDOFF_OK_NO_IOCP' }
         else { 'HANDOFF_FAILED' }
