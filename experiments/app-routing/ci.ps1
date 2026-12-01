@@ -3,7 +3,7 @@
 param(
     [string] $WinDivert = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'windivert'),
     [string] $Output = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'app-routing-results'),
-    [int] $BudgetSeconds = 1380,
+    [int] $BudgetSeconds = 1900,
     [string] $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 )
 
@@ -24,6 +24,7 @@ $LocalNrpt = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPol
 $GpoNrpt = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig'
 $ProbeKey = '{0d6f3b8e-5a4c-4c1e-9a7b-617070726f01}'
 $Deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
+$CleanAllowanceSeconds = 60
 $script:Responders = [System.Collections.Generic.List[object]]::new()
 $script:CreatedKeys = [System.Collections.Generic.List[string]]::new()
 $script:SetValues = [System.Collections.Generic.List[object]]::new()
@@ -418,7 +419,7 @@ function Restore-Clean {
 function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $details = [ordered] @{}
-    if ([DateTime]::UtcNow.AddSeconds($Seconds) -gt $Deadline) {
+    if ([DateTime]::UtcNow.AddSeconds($Seconds + $CleanAllowanceSeconds) -gt $Deadline) {
         $verdict = 'SKIPPED_DEADLINE'
     } else {
         try {
@@ -493,7 +494,7 @@ $BrowserBody = {
 
     $policyData = Join-Path $Output "browser-policy-profile-$tag"
     $script:BrowserProfiles.Add($policyData)
-    $policyPage = Invoke-Bounded $exe ($common + @("--user-data-dir=$policyData", '--virtual-time-budget=5000', '--dump-dom', $browser.policy_page)) 20
+    $policyPage = Invoke-Bounded $exe ($common + @("--user-data-dir=$policyData", '--virtual-time-budget=5000', '--dump-dom', $browser.policy_page)) 15
     $d.policy_page = [ordered] @{
         url = $browser.policy_page
         exit_code = $policyPage.exit_code
@@ -510,9 +511,9 @@ $BrowserBody = {
     Remove-Item -LiteralPath $netLog -Force -ErrorAction SilentlyContinue
     Clear-DnsClientCache
     $before = @(Get-ResponderQueries $dns).Count
-    $run = Invoke-Bounded $exe ($common + @("--user-data-dir=$userData", "--log-net-log=$netLog", '--timeout=15000', '--dump-dom', 'http://www.example.com/')) 45
+    $run = Invoke-Bounded $exe ($common + @("--user-data-dir=$userData", "--log-net-log=$netLog", '--timeout=10000', '--dump-dom', 'http://www.example.com/')) 30
     $d.browser_run = [ordered] @{
-        outcome = if ($run.timed_out) { 'killed after 45 s' } else { "exited $($run.exit_code)" }
+        outcome = if ($run.timed_out) { 'killed after 30 s' } else { "exited $($run.exit_code)" }
         exit_code = $run.exit_code
         timed_out = $run.timed_out
         stdout_length = "$($run.stdout)".Length
@@ -547,7 +548,7 @@ $environment = [ordered] @{
 try {
     Remove-ProbeState
 
-    Invoke-Case 'nrpt-loopback' 120 {
+    Invoke-Case 'nrpt-loopback' 100 {
         param($d)
         $dns = Start-Responder
         Add-ProbeRule
@@ -565,7 +566,7 @@ try {
         else { 'NOT_EFFECTIVE' }
     }
 
-    Invoke-Case 'nrpt-registry' 120 {
+    Invoke-Case 'nrpt-registry' 80 {
         param($d)
         $dns = Start-Responder
         $d.template_source = if ($script:NrptTemplate) { 'nrpt-loopback' } else { 'default' }
@@ -593,7 +594,7 @@ try {
         if ($d.step_paramchange.matched) { 'EFFECTIVE_AFTER_PARAMCHANGE' } else { 'NOT_EFFECTIVE' }
     }
 
-    Invoke-Case 'explicit-server-bypass' 90 {
+    Invoke-Case 'explicit-server-bypass' 45 {
         param($d)
         $interface = Get-InterfaceDnsServer
         if (-not $interface) { return 'NO_INTERFACE_SERVER' }
@@ -613,7 +614,7 @@ try {
         }
     }
 
-    Invoke-Case 'gpo-nrpt-precedence' 240 {
+    Invoke-Case 'gpo-nrpt-precedence' 200 {
         param($d)
         $dns = Start-Responder
         Add-ProbeRule
@@ -670,11 +671,11 @@ try {
 
     foreach ($BrowserName in $Browsers.Keys) {
         foreach ($DohMode in 'default', 'automatic', 'secure') {
-            Invoke-Case "browser-doh-$BrowserName-$DohMode" 75 $BrowserBody
+            Invoke-Case "browser-doh-$BrowserName-$DohMode" 70 $BrowserBody
         }
     }
 
-    Invoke-Case 'nrpt-dead-server' 150 {
+    Invoke-Case 'nrpt-dead-server' 100 {
         param($d)
         Clear-DnsClientCache
         $d.baseline = Resolve-Bounded
@@ -704,7 +705,7 @@ try {
         else { 'FAIL_CLOSED' }
     }
 
-    Invoke-Case 'socket-handoff' 180 {
+    Invoke-Case 'socket-handoff' 150 {
         param($d)
         $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
         $script:Handoff = [ordered] @{ Dir = $null; Task = $null; ReceiverTask = $null; User = $null; Processes = [System.Collections.Generic.List[object]]::new() }
@@ -835,7 +836,7 @@ try {
         else { 'HANDOFF_FAILED' }
     }
 
-    Invoke-Case 'divert-fake-range' 90 {
+    Invoke-Case 'divert-fake-range' 60 {
         param($d)
         $dll = Join-Path $WinDivert 'WinDivert.dll'
         if (-not (Test-Path -LiteralPath $dll)) { return 'NOT_RUN_NO_WINDIVERT' }

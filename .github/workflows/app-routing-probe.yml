@@ -29,7 +29,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -43,7 +43,7 @@ jobs:
       - name: Fetch and verify WinDivert
         run: .github/scripts/fetch-windivert.ps1 -Arch x64 -Output (Join-Path $env:RUNNER_TEMP 'windivert')
       - name: Probe NRPT, the DNS responder and WinDivert
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           PROBE_PYTHON: ${{ steps.python.outputs.python-path }}
         run: experiments/app-routing/ci.ps1 -Python $env:PROBE_PYTHON
