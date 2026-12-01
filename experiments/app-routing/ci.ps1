@@ -138,7 +138,7 @@ function Get-Class($Addresses) {
 function Resolve-Bounded {
     param([string] $Type = 'A', [string] $Server, [switch] $DnsOnly, [int] $TimeoutSeconds = 10)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $job = Start-ThreadJob -ArgumentList $Name, $Type, $Server, $DnsOnly.IsPresent -ScriptBlock {
+    $job = Start-ThreadJob -ThrottleLimit 64 -ArgumentList $Name, $Type, $Server, $DnsOnly.IsPresent -ScriptBlock {
         param($QueryName, $QueryType, $QueryServer, $QueryDnsOnly)
         $arguments = @{ Name = $QueryName; Type = $QueryType; ErrorAction = 'Stop' }
         if ($QueryServer) { $arguments.Server = $QueryServer }
@@ -162,6 +162,9 @@ function Resolve-Bounded {
             $result.error = $_.Exception.Message
         }
         Remove-Job -Job $job -Force
+    } else {
+        try { $job.StopJobAsync() } catch { }
+        $result.job_stop_requested = $true
     }
     $result.elapsed_ms = $watch.ElapsedMilliseconds
     $result.class = Get-Class $result.addresses
