@@ -10,6 +10,11 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'ci.ps1 must run elevated: it changes NRPT rules, policy registry keys and opens WinDivert'
+}
+
 $Name = 'www.example.com'
 $Fake = '198.18.0.7'
 $ResponderAddress = '127.53.0.1'
@@ -271,13 +276,11 @@ function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
 }
 
 $script:Cases = [System.Collections.Generic.List[object]]::new()
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $os = Get-CimInstance Win32_OperatingSystem
 $environment = [ordered] @{
     os = $os.Caption
     build = $os.BuildNumber
     version = [Environment]::OSVersion.VersionString
-    elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     python = (Invoke-Bounded $Python @('--version') 10).stdout
     interface_dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { [ordered] @{ interface = $_.InterfaceAlias; servers = @($_.ServerAddresses) } })
     gpo_nrpt_present_at_start = Test-Path -LiteralPath $GpoNrpt
