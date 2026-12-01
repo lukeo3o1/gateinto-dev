@@ -174,6 +174,13 @@ mod tests {
         }
     }
 
+    fn answer() -> TestPacket {
+        TestPacket {
+            acknowledgment: 8,
+            ..TestPacket::reply(SYN | ACK)
+        }
+    }
+
     fn to_port(port: u16, packet: TestPacket) -> TestPacket {
         TestPacket {
             destination_port: port,
@@ -674,20 +681,73 @@ mod tests {
     }
 
     #[test]
-    fn another_remote_port_on_a_live_flow_is_a_key_collision() {
+    fn a_new_syn_to_another_remote_port_replaces_a_flow_the_listener_has_not_answered() {
         let mut harness = Harness::new(8);
         harness.verdict(syn(7));
-        assert_eq!(harness.verdict(to_port(OTHER_PORT, syn(9))), DROP);
-        assert_eq!(
-            harness.verdict(to_port(OTHER_PORT, TestPacket::client(ACK))),
-            DROP
-        );
+        let (verdict, packet) = harness.send(to_port(OTHER_PORT, syn(9)));
+        assert_eq!(verdict, INJECT);
+        assert_eq!(header(&packet).3, LISTENER.get());
+        let (verdict, packet) = harness.send(TestPacket::reply(SYN | ACK));
+        assert_eq!(verdict, INJECT);
+        assert_eq!(header(&packet).2, OTHER_PORT);
+        let counters = harness.counters();
+        assert_eq!((counters.new_flows, counters.key_collisions), (2, 0));
+    }
+
+    #[test]
+    fn a_same_sequence_syn_or_a_non_syn_packet_to_another_remote_port_is_a_key_collision() {
+        let mut harness = Harness::new(8);
+        harness.verdict(syn(7));
+        for packet in [
+            syn(7),
+            TestPacket::client(ACK),
+            TestPacket::client(SYN | ACK),
+        ] {
+            assert_eq!(harness.verdict(to_port(OTHER_PORT, packet)), DROP);
+        }
         let (verdict, packet) = harness.send(TestPacket::reply(ACK));
         assert_eq!(verdict, INJECT);
         assert_eq!(header(&packet).2, REMOTE_PORT);
         let counters = harness.counters();
-        assert_eq!(counters.key_collisions, 2);
-        assert_eq!(counters.new_flows, 1);
+        assert_eq!((counters.new_flows, counters.key_collisions), (1, 3));
+    }
+
+    #[test]
+    fn another_remote_port_on_an_answered_or_established_flow_is_a_key_collision() {
+        let final_ack = TestPacket {
+            acknowledgment: answer().sequence + 1,
+            ..TestPacket::client(ACK)
+        };
+        for (name, handshake, now) in [
+            ("answered", [answer()].to_vec(), Duration::ZERO),
+            (
+                "established",
+                [answer(), final_ack].to_vec(),
+                OPENING_TIMEOUT,
+            ),
+        ] {
+            let mut harness = Harness::new(8);
+            harness.verdict(syn(7));
+            for packet in handshake {
+                assert_eq!(harness.verdict(packet), INJECT, "{name}");
+            }
+            harness.at(now);
+            assert_eq!(harness.verdict(to_port(OTHER_PORT, syn(9))), DROP, "{name}");
+            assert_eq!(
+                harness.verdict(to_port(OTHER_PORT, TestPacket::client(ACK))),
+                DROP,
+                "{name}"
+            );
+            let (verdict, packet) = harness.send(TestPacket::reply(ACK));
+            assert_eq!(verdict, INJECT, "{name}");
+            assert_eq!(header(&packet).2, REMOTE_PORT, "{name}");
+            let counters = harness.counters();
+            assert_eq!(
+                (counters.new_flows, counters.key_collisions),
+                (1, 2),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -727,6 +787,7 @@ mod tests {
         for fin in [TestPacket::client(FIN | ACK), TestPacket::reply(FIN | ACK)] {
             let mut harness = Harness::new(8);
             harness.verdict(syn(7));
+            harness.verdict(answer());
             harness.verdict(fin);
             harness.verdict(fin);
             assert_eq!(harness.verdict(to_port(OTHER_PORT, syn(9))), DROP);

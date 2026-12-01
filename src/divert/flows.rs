@@ -77,6 +77,14 @@ impl Flow {
         retained && now.saturating_duration_since(self.last_seen) < idle_timeout
     }
 
+    fn replaceable_by(&self, syn: &Segment) -> bool {
+        match self.phase {
+            Phase::Opening { reply: None, .. } => syn.sequence != self.initial.sequence,
+            Phase::Opening { reply: Some(_), .. } | Phase::Established => false,
+            Phase::Ended(_) => true,
+        }
+    }
+
     fn seen(&mut self, segment: &Segment, outbound: bool, now: Instant, injected: bool) {
         self.last_seen = now;
         match &mut self.phase {
@@ -160,7 +168,7 @@ impl Flows {
             }
             return admission;
         };
-        let admission = if syn && matches!(flow.phase, Phase::Ended(_)) {
+        let admission = if syn && flow.replaceable_by(segment) {
             Admission::Created
         } else if flow.remote_port != segment.destination_port {
             return Admission::Collision;

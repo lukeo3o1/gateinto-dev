@@ -1053,8 +1053,15 @@ Flow table:
   activity.
 - A pure SYN (SYN without ACK) with no flow creates one; with the same
   sequence number it is a retransmit; with a new one, or on an ended flow, it
-  replaces the flow (the local port was reused). A packet whose remote port
-  differs from the flow's is a key collision, dropped and counted.
+  replaces the flow (the local port was reused). A pure SYN with a new
+  sequence number also replaces a flow the listener has not answered (no
+  injected SYN-ACK acknowledges its SYN) whatever its remote port: the
+  client gave up on that handshake and reused the local port for another
+  destination, which would otherwise be blocked until the opening deadline.
+  Any other packet whose remote port differs from the flow's, including a
+  SYN with the flow's sequence number, is a key collision, dropped and
+  counted: once the listener has answered, its connection depends on the
+  flow's remote port.
 - A handshake has four minutes from its initial SYN, using the RFC 5382
   transitory timeout as the opening bound. Retransmissions keep the mapping
   but do not extend its deadline. A SYN-ACK that acknowledges the client SYN
@@ -1812,9 +1819,13 @@ implemented in `src/divert/`):**
   partial checksums; packets with IPv4 options dropped unchanged in both
   directions.
 - Flow table: creation by pure SYN, retransmit, replacement on a new
-  sequence number or after the flow ended, key collision, orphan, reply
-  without a flow, end on RST, end on FIN in both directions, linger, idle
-  expiry, capacity, the full-table sweep at most once per second.
+  sequence number or after the flow ended, replacement of an unanswered
+  flow by a new SYN to another remote port, key collision on another
+  remote port (a non-SYN packet or a SYN with the flow's sequence number
+  on an unanswered flow, a new SYN or a non-SYN packet on an answered or
+  established one), orphan, reply without a flow, end on RST, end on FIN
+  in both directions, linger, idle expiry, capacity, the full-table sweep
+  at most once per second.
 - Drop classification for every reason, with counters.
 - `divert::filter` for N = 1, 43 and 63 and a few ports.
 - A cargo-fuzz target `divert-engine` over `Engine::process`, using the
