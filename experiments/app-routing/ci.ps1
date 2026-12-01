@@ -1,0 +1,442 @@
+#Requires -Version 7
+[CmdletBinding()]
+param(
+    [string] $WinDivert = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'windivert'),
+    [string] $Output = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'app-routing-results'),
+    [int] $BudgetSeconds = 780
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version Latest
+
+$Name = 'www.example.com'
+$Fake = '198.18.0.7'
+$ResponderAddress = '127.53.0.1'
+$Comment = 'Gateinto-application-routing'
+$LocalNrpt = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
+$GpoNrpt = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig'
+$ProbeKey = '{0d6f3b8e-5a4c-4c1e-9a7b-617070726f01}'
+$Deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
+$Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+$script:Responders = [System.Collections.Generic.List[object]]::new()
+$script:CreatedGpoPaths = [System.Collections.Generic.List[string]]::new()
+$script:NrptTemplate = $null
+
+$null = New-Item -ItemType Directory -Path $Output -Force
+
+function Read-Text([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+    try { [System.IO.StreamReader]::new($stream).ReadToEnd() } finally { $stream.Dispose() }
+}
+
+function Read-JsonLines([string] $Path) {
+    foreach ($line in (Read-Text $Path) -split "`r?`n") {
+        if (-not $line.Trim()) { continue }
+        try { $line | ConvertFrom-Json -AsHashtable } catch { @{ event = 'unparsed'; line = $line } }
+    }
+}
+
+function Invoke-Bounded([string] $File, [string[]] $Arguments, [int] $TimeoutSeconds) {
+    $info = [System.Diagnostics.ProcessStartInfo]::new($File)
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $exited = $process.WaitForExit($TimeoutSeconds * 1000)
+    if (-not $exited) {
+        try { $process.Kill($true) } catch { }
+        $null = $process.WaitForExit(5000)
+    }
+    $null = $stdout.Wait(5000)
+    $null = $stderr.Wait(5000)
+    [ordered] @{
+        exit_code = if ($exited) { $process.ExitCode } else { $null }
+        timed_out = -not $exited
+        stdout = if ($stdout.IsCompleted) { $stdout.Result } else { $null }
+        stderr = if ($stderr.IsCompleted) { $stderr.Result } else { $null }
+    }
+}
+
+function Start-Responder {
+    $log = Join-Path $Output "responder-$([guid]::NewGuid().ToString('N').Substring(0, 8)).log"
+    $arguments = @((Join-Path $PSScriptRoot 'dns_responder.py'), '--bind', $ResponderAddress, '--port', '53', '--name', $Name, '--address', $Fake)
+    $process = Start-Process -FilePath $Python -ArgumentList $arguments -RedirectStandardOutput $log -RedirectStandardError "$log.err" -NoNewWindow -PassThru
+    $instance = [pscustomobject] @{ Process = $process; Log = $log }
+    $script:Responders.Add($instance)
+    $until = [DateTime]::UtcNow.AddSeconds(10)
+    while ([DateTime]::UtcNow -lt $until) {
+        if (@(Read-JsonLines $log | Where-Object { $_.event -eq 'ready' }).Count) { return $instance }
+        if ($process.HasExited) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "DNS responder did not start: $(Read-Text $log) $(Read-Text "$log.err")"
+}
+
+function Get-ResponderQueries($ResponderInstance) {
+    @(Read-JsonLines $ResponderInstance.Log | Where-Object { $_.event -eq 'query' })
+}
+
+function Stop-Responders {
+    foreach ($instance in $script:Responders) {
+        if (-not $instance.Process.HasExited) {
+            try { Stop-Process -Id $instance.Process.Id -Force } catch { }
+        }
+    }
+    $script:Responders.Clear()
+}
+
+function Add-ProbeRule {
+    Add-DnsClientNrptRule -Namespace $Name -NameServers $ResponderAddress -Comment $Comment
+}
+
+function Remove-ProbeState {
+    Stop-Responders
+    foreach ($rule in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq $Comment })) {
+        try { Remove-DnsClientNrptRule -Name $rule.Name -Force } catch { Write-Warning "remove NRPT rule $($rule.Name): $_" }
+    }
+    foreach ($path in @("$LocalNrpt\$ProbeKey", "$GpoNrpt\$ProbeKey")) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+    for ($i = $script:CreatedGpoPaths.Count - 1; $i -ge 0; $i--) {
+        $path = $script:CreatedGpoPaths[$i]
+        if ((Test-Path -LiteralPath $path) -and -not (Get-ChildItem -LiteralPath $path)) { Remove-Item -LiteralPath $path -Force }
+    }
+    $script:CreatedGpoPaths.Clear()
+    Clear-DnsClientCache
+}
+
+function Get-RegistryKeys([string] $Root) {
+    if (-not (Test-Path -LiteralPath $Root)) { return @() }
+    @(Get-ChildItem -LiteralPath $Root | ForEach-Object {
+        $key = $_
+        [ordered] @{
+            key = $key.PSChildName
+            entries = @($key.GetValueNames() | ForEach-Object {
+                [ordered] @{ name = $_; kind = "$($key.GetValueKind($_))"; data = $key.GetValue($_) }
+            })
+        }
+    })
+}
+
+function Set-RegistryRule([string] $Path, $Values) {
+    $null = New-Item -Path $Path -Force
+    foreach ($value in $Values) {
+        $null = New-ItemProperty -LiteralPath $Path -Name $value.name -PropertyType $value.kind -Value $value.data -Force
+    }
+}
+
+function Get-Class($Addresses) {
+    $present = @($Addresses | Where-Object { $_ })
+    if ($present -contains $Fake) { 'fake' } elseif ($present.Count) { 'real' } else { 'none' }
+}
+
+function Resolve-Bounded {
+    param([string] $Type = 'A', [string] $Server, [switch] $DnsOnly, [int] $TimeoutSeconds = 10)
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $job = Start-ThreadJob -ArgumentList $Name, $Type, $Server, $DnsOnly.IsPresent -ScriptBlock {
+        param($QueryName, $QueryType, $QueryServer, $QueryDnsOnly)
+        $arguments = @{ Name = $QueryName; Type = $QueryType; ErrorAction = 'Stop' }
+        if ($QueryServer) { $arguments.Server = $QueryServer }
+        if ($QueryDnsOnly) { $arguments.DnsOnly = $true }
+        foreach ($record in Resolve-DnsName @arguments) {
+            $data = $null
+            foreach ($property in 'IPAddress', 'NameHost', 'PrimaryServer') {
+                if ($record.PSObject.Properties[$property]) { $data = "$($record.$property)"; break }
+            }
+            [ordered] @{ section = "$($record.Section)"; type = "$($record.Type)"; name = $record.Name; ttl = $record.TTL; data = $data }
+        }
+    }
+    $result = [ordered] @{ type = $Type; server = $Server; dns_only = $DnsOnly.IsPresent; outcome = 'timeout'; addresses = @(); records = @(); error = $null; elapsed_ms = $null }
+    if (Wait-Job -Job $job -Timeout $TimeoutSeconds) {
+        try {
+            $result.records = @(Receive-Job -Job $job -ErrorAction Stop)
+            $result.outcome = 'answer'
+            $result.addresses = @($result.records | Where-Object { $_.section -eq 'Answer' -and $_.type -in 'A', 'AAAA' } | ForEach-Object { $_.data })
+        } catch {
+            $result.outcome = 'error'
+            $result.error = $_.Exception.Message
+        }
+        Remove-Job -Job $job -Force
+    }
+    $result.elapsed_ms = $watch.ElapsedMilliseconds
+    $result.class = Get-Class $result.addresses
+    $result
+}
+
+function Resolve-Dotnet([int] $TimeoutSeconds = 10) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered] @{ api = 'System.Net.Dns.GetHostAddresses'; outcome = 'timeout'; addresses = @(); error = $null; elapsed_ms = $null }
+    try {
+        $task = [System.Net.Dns]::GetHostAddressesAsync($Name)
+        if ($task.Wait($TimeoutSeconds * 1000)) {
+            $result.outcome = 'answer'
+            $result.addresses = @($task.Result | ForEach-Object { $_.IPAddressToString })
+        }
+    } catch {
+        $result.outcome = 'error'
+        $result.error = $_.Exception.GetBaseException().Message
+    }
+    $result.elapsed_ms = $watch.ElapsedMilliseconds
+    $result.class = Get-Class $result.addresses
+    $result
+}
+
+function Wait-Resolution {
+    param([scriptblock] $Resolver, [string] $Want, [int] $Seconds, [switch] $NoClear)
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $attempts = [System.Collections.Generic.List[object]]::new()
+    $matched = $false
+    do {
+        if (-not $NoClear) { Clear-DnsClientCache }
+        $attempt = & $Resolver
+        $attempt.at_ms = $watch.ElapsedMilliseconds
+        $attempts.Add($attempt)
+        $matched = $attempt.class -eq $Want
+        if ($matched) { break }
+        Start-Sleep -Milliseconds 500
+    } while ($watch.Elapsed.TotalSeconds -lt $Seconds)
+    [ordered] @{
+        want = $Want
+        matched = $matched
+        elapsed_ms = $watch.ElapsedMilliseconds
+        cache_cleared_each_attempt = -not $NoClear
+        attempt_count = $attempts.Count
+        first = $attempts[0]
+        last = $attempts[$attempts.Count - 1]
+    }
+}
+
+function Select-Present($Object, [string[]] $Properties) {
+    $item = [ordered] @{}
+    foreach ($property in $Properties) {
+        if ($Object.PSObject.Properties[$property]) { $item[$property] = "$($Object.$property)" }
+    }
+    $item
+}
+
+function Get-CacheEntries {
+    @(Get-DnsClientCache -Entry $Name -ErrorAction SilentlyContinue | ForEach-Object {
+        Select-Present $_ 'Entry', 'Name', 'Type', 'Status', 'Section', 'TimeToLive', 'Data'
+    })
+}
+
+function Get-NrptPolicy {
+    $policy = try { Get-DnsClientNrptPolicy -Effective -ErrorAction Stop } catch { Get-DnsClientNrptPolicy -ErrorAction SilentlyContinue }
+    @($policy | ForEach-Object {
+        $item = [ordered] @{}
+        foreach ($property in $_.PSObject.Properties) {
+            if ($property.Name -notlike 'Cim*' -and $property.Name -ne 'PSComputerName') { $item[$property.Name] = $property.Value }
+        }
+        $item
+    })
+}
+
+function Get-InterfaceDnsServer {
+    Get-DnsClientServerAddress -AddressFamily IPv4 |
+        Where-Object { $_.ServerAddresses -and $_.InterfaceAlias -notlike 'Loopback*' } |
+        Select-Object -First 1
+}
+
+function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $details = [ordered] @{}
+    if ([DateTime]::UtcNow.AddSeconds($Seconds) -gt $Deadline) {
+        $verdict = 'SKIPPED_DEADLINE'
+    } else {
+        try {
+            $out = @(& $Body $details)
+            $verdict = if ($out.Count -and $out[-1] -is [string]) { $out[-1] } else { 'HARNESS_ERROR' }
+            if ($out.Count -gt 1) { $details.harness_noise = @($out[0..($out.Count - 2)] | ForEach-Object { "$_" }) }
+        } catch {
+            $verdict = 'HARNESS_ERROR'
+            $details.error = "$_"
+            $details.at = $_.InvocationInfo.PositionMessage
+        } finally {
+            try { Remove-ProbeState } catch { $details.cleanup_error = "$_" }
+        }
+    }
+    $record = [ordered] @{ name = $CaseName; verdict = $verdict; elapsed_ms = $watch.ElapsedMilliseconds; details = $details }
+    $script:Cases.Add($record)
+    "=== APP-ROUTING CASE $CaseName BEGIN ==="
+    $record | ConvertTo-Json -Depth 10 -Compress
+    "=== APP-ROUTING CASE $CaseName END ==="
+}
+
+$script:Cases = [System.Collections.Generic.List[object]]::new()
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+$os = Get-CimInstance Win32_OperatingSystem
+$environment = [ordered] @{
+    os = $os.Caption
+    build = $os.BuildNumber
+    version = [Environment]::OSVersion.VersionString
+    elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    python = (Invoke-Bounded $Python @('--version') 10).stdout
+    interface_dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { [ordered] @{ interface = $_.InterfaceAlias; servers = @($_.ServerAddresses) } })
+    gpo_nrpt_present_at_start = Test-Path -LiteralPath $GpoNrpt
+    local_nrpt_at_start = Get-RegistryKeys $LocalNrpt
+}
+
+try {
+    Remove-ProbeState
+
+    Invoke-Case 'nrpt-loopback' 120 {
+        param($d)
+        $dns = Start-Responder
+        Add-ProbeRule
+        $d.registry = @(Get-RegistryKeys $LocalNrpt | Where-Object { $_.entries | Where-Object { $_.name -eq 'Comment' -and $_.data -eq $Comment } })
+        if ($d.registry.Count -eq 1) { $script:NrptTemplate = $d.registry[0].entries }
+        $d.resolve_dnsname = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 30
+        $d.dotnet = Wait-Resolution -Resolver { Resolve-Dotnet } -Want 'fake' -Seconds 30
+        $d.aaaa = Resolve-Bounded -Type AAAA
+        $d.cache = Get-CacheEntries
+        Remove-DnsClientNrptRule -Name (Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $Comment }).Name -Force
+        $d.after_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
+        $d.responder_queries = Get-ResponderQueries $dns
+        if ($d.resolve_dnsname.matched -and $d.dotnet.matched) { 'RESOLVED_FAKE' }
+        elseif ($d.resolve_dnsname.matched -or $d.dotnet.matched) { 'PARTIAL' }
+        else { 'NOT_EFFECTIVE' }
+    }
+
+    Invoke-Case 'nrpt-registry' 120 {
+        param($d)
+        $dns = Start-Responder
+        $d.template_source = if ($script:NrptTemplate) { 'nrpt-loopback' } else { 'default' }
+        $values = $script:NrptTemplate ?? @(
+            @{ name = 'Version'; kind = 'DWord'; data = 2 }
+            @{ name = 'ConfigOptions'; kind = 'DWord'; data = 8 }
+            @{ name = 'Name'; kind = 'MultiString'; data = [string[]] @($Name) }
+            @{ name = 'GenericDNSServers'; kind = 'String'; data = $ResponderAddress }
+            @{ name = 'IPSECCARestriction'; kind = 'String'; data = '' }
+            @{ name = 'Comment'; kind = 'String'; data = $Comment }
+            @{ name = 'DisplayName'; kind = 'String'; data = '' }
+        )
+        $d.rule_values = $values
+        Clear-DnsClientCache
+        Set-RegistryRule "$LocalNrpt\$ProbeKey" $values
+        $d.listed_by_cmdlet = @(Get-DnsClientNrptRule | Where-Object { $_.Name -eq $ProbeKey }).Count -eq 1
+        Start-Sleep -Seconds 10
+        $d.step_none = Resolve-Bounded
+        if ($d.step_none.class -eq 'fake') { return 'EFFECTIVE_WITHOUT_RELOAD' }
+        $d.step_cache_clear = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 10
+        if ($d.step_cache_clear.matched) { return 'EFFECTIVE_AFTER_CACHE_CLEAR' }
+        $d.paramchange = Invoke-Bounded 'sc.exe' @('control', 'dnscache', 'paramchange') 30
+        $d.step_paramchange = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 10
+        $d.responder_queries = Get-ResponderQueries $dns
+        if ($d.step_paramchange.matched) { 'EFFECTIVE_AFTER_PARAMCHANGE' } else { 'NOT_EFFECTIVE' }
+    }
+
+    Invoke-Case 'nrpt-dead-server' 120 {
+        param($d)
+        Clear-DnsClientCache
+        $d.baseline = Resolve-Bounded
+        Add-ProbeRule
+        $d.udp_listeners = @(Get-NetUDPEndpoint -LocalAddress $ResponderAddress -ErrorAction SilentlyContinue | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort) pid $($_.OwningProcess)" })
+        Clear-DnsClientCache
+        $d.resolve_dnsname = Resolve-Bounded -TimeoutSeconds 30
+        Clear-DnsClientCache
+        $d.dotnet = Resolve-Dotnet -TimeoutSeconds 30
+        $d.cache = Get-CacheEntries
+        $classes = @($d.resolve_dnsname.class, $d.dotnet.class)
+        $outcomes = @($d.resolve_dnsname.outcome, $d.dotnet.outcome)
+        if ($d.baseline.class -ne 'real') { 'INCONCLUSIVE_NO_BASELINE' }
+        elseif ($classes -contains 'real') { 'FAIL_OPEN' }
+        elseif ($classes -contains 'fake') { 'UNEXPECTED_FAKE' }
+        elseif ($outcomes -contains 'timeout') { 'FAIL_CLOSED_TIMEOUT' }
+        else { 'FAIL_CLOSED' }
+    }
+
+    Invoke-Case 'explicit-server-bypass' 90 {
+        param($d)
+        $interface = Get-InterfaceDnsServer
+        if (-not $interface) { return 'NO_INTERFACE_SERVER' }
+        $d.interface = $interface.InterfaceAlias
+        $d.server = @($interface.ServerAddresses)[0]
+        $dns = Start-Responder
+        Add-ProbeRule
+        $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
+        if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
+        $before = (Get-ResponderQueries $dns).Count
+        $d.explicit = Resolve-Bounded -Server $d.server -DnsOnly
+        $d.responder_queries_during_explicit = (Get-ResponderQueries $dns).Count - $before
+        switch ($d.explicit.class) {
+            'real' { 'BYPASSES_NRPT' }
+            'fake' { 'FOLLOWS_NRPT' }
+            default { 'NO_ANSWER' }
+        }
+    }
+
+    Invoke-Case 'gpo-nrpt-precedence' 240 {
+        param($d)
+        $null = Start-Responder
+        Add-ProbeRule
+        $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
+        if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
+        $d.policy_before = Get-NrptPolicy
+        $path = $GpoNrpt
+        $missing = [System.Collections.Generic.List[string]]::new()
+        while (-not (Test-Path -LiteralPath $path)) { $missing.Insert(0, $path); $path = Split-Path -Path $path -Parent }
+        $script:CreatedGpoPaths.AddRange($missing)
+        $d.created_gpo_paths = @($missing)
+        Set-RegistryRule "$GpoNrpt\$ProbeKey" @(
+            @{ name = 'Version'; kind = 'DWord'; data = 2 }
+            @{ name = 'ConfigOptions'; kind = 'DWord'; data = 8 }
+            @{ name = 'Name'; kind = 'MultiString'; data = [string[]] @('.gpo-probe.invalid') }
+            @{ name = 'GenericDNSServers'; kind = 'String'; data = '127.53.0.2' }
+            @{ name = 'IPSECCARestriction'; kind = 'String'; data = '' }
+            @{ name = 'Comment'; kind = 'String'; data = 'Gateinto-gpo-probe' }
+        )
+        $d.after_cache_clear = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
+        $verdict = 'LOCAL_IGNORED_ON_CACHE_CLEAR'
+        if (-not $d.after_cache_clear.matched) {
+            $d.gpupdate = Invoke-Bounded 'gpupdate.exe' @('/target:computer', '/force') 120
+            $d.gpo_key_after_gpupdate = Test-Path -LiteralPath "$GpoNrpt\$ProbeKey"
+            $d.after_gpupdate = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
+            $verdict = if ($d.after_gpupdate.matched) { 'LOCAL_IGNORED_AFTER_GPUPDATE' } else { 'LOCAL_STILL_EFFECTIVE' }
+        }
+        $d.policy_with_gpo = Get-NrptPolicy
+        Remove-Item -LiteralPath "$GpoNrpt\$ProbeKey" -Recurse -Force
+        $d.restored_after_gpo_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
+        $verdict
+    }
+
+    Invoke-Case 'divert-fake-range' 90 {
+        param($d)
+        $dll = Join-Path $WinDivert 'WinDivert.dll'
+        if (-not (Test-Path -LiteralPath $dll)) { return 'NOT_RUN_NO_WINDIVERT' }
+        $d.route = @(Find-NetRoute -RemoteIPAddress $Fake -ErrorAction SilentlyContinue | ForEach-Object {
+            Select-Present $_ 'DestinationPrefix', 'NextHop', 'InterfaceAlias', 'IPAddress', 'RouteMetric'
+        })
+        $run = Invoke-Bounded $Python @((Join-Path $PSScriptRoot 'divert_probe.py'), '--dll', $dll, '--address', $Fake, '--port', '443', '--timeout', '5') 60
+        $d.process = $run
+        $lines = @(($run.stdout ?? '') -split "`r?`n" | Where-Object { $_.Trim() })
+        if (-not $lines.Count) { return 'HARNESS_ERROR' }
+        $probe = $lines[-1] | ConvertFrom-Json -AsHashtable
+        $d.probe = $probe
+        if (-not $probe.opened) { 'OPEN_FAILED' } elseif ($probe.syn_seen) { 'SYN_SEEN' } else { 'SYN_NOT_SEEN' }
+    }
+} finally {
+    try { Remove-ProbeState } catch { Write-Warning "final cleanup: $_" }
+    Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
+}
+
+$aggregate = [ordered] @{ environment = $environment; cases = $script:Cases }
+$json = $aggregate | ConvertTo-Json -Depth 12
+$aggregatePath = Join-Path $Output 'aggregate.json'
+Set-Content -LiteralPath $aggregatePath -Value $json -Encoding utf8
+'=== APP-ROUTING AGGREGATE BEGIN ==='
+$json
+'=== APP-ROUTING AGGREGATE END ==='
+
+if ($env:GITHUB_STEP_SUMMARY) {
+    $summary = @("### App routing probe on $($environment.os) build $($environment.build)", '', '| Case | Verdict | Elapsed ms |', '|---|---|---|')
+    $summary += $script:Cases | ForEach-Object { "| ``$($_.name)`` | ``$($_.verdict)`` | $($_.elapsed_ms) |" }
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary + '')
+}
+
+if ($script:Cases | Where-Object { $_.verdict -in 'HARNESS_ERROR', 'SKIPPED_DEADLINE' }) { exit 1 }
+exit 0
