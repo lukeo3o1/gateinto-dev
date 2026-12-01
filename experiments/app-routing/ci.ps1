@@ -3,7 +3,7 @@
 param(
     [string] $WinDivert = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'windivert'),
     [string] $Output = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'app-routing-results'),
-    [int] $BudgetSeconds = 840,
+    [int] $BudgetSeconds = 1380,
     [string] $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 )
 
