@@ -24,8 +24,10 @@ Each case starts its own responder and rules and removes NRPT rules, registry ke
 ends, whatever the outcome. Before and after each case the harness removes every rule with the comment
 `Gateinto-application-routing` and every key it wrote, then polls for up to 30 s, clearing the cache each time, until
 no such rule is listed by `Get-DnsClientNrptRule` or `Get-DnsClientNrptPolicy` and `www.example.com` resolves to a
-real address. The waits are recorded as `clean_start` and `clean_end`, with the NRPT registry keys left afterwards; a
-case that does not start clean is `INCONCLUSIVE_DIRTY_START`. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 23
+real address. If that fails, it sends `sc control dnscache paramchange` and waits again, then, once any case has
+written a Group Policy NRPT key, runs `gpupdate /target:computer /force` and waits once more. Each step is recorded in
+`clean_start` and `clean_end`, with the NRPT registry keys left afterwards; a case that still does not start clean is
+`INCONCLUSIVE_DIRTY_START`. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 23
 minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cache before each attempt unless noted.
 
 | Case | Question | Verdicts |
@@ -44,5 +46,5 @@ minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cach
 `ci.ps1` prints each case as one JSON line between `=== APP-ROUTING CASE <name> BEGIN ===` and
 `=== APP-ROUTING CASE <name> END ===`, then the aggregate between `=== APP-ROUTING AGGREGATE BEGIN ===` and
 `=== APP-ROUTING AGGREGATE END ===`, writes it to `$env:RUNNER_TEMP/app-routing-results/aggregate.json` (uploaded with
-the responder logs and the browser net logs) and appends a table to the job summary. The job is red only for `HARNESS_ERROR` or
-`SKIPPED_DEADLINE`; every other verdict is a finding.
+the responder logs and the browser net logs) and appends a table to the job summary. The job is red only for `HARNESS_ERROR`,
+`SKIPPED_DEADLINE` or `INCONCLUSIVE_DIRTY_START`; every other verdict is a finding.

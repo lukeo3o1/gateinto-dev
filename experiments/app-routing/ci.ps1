@@ -29,6 +29,7 @@ $script:CreatedKeys = [System.Collections.Generic.List[string]]::new()
 $script:SetValues = [System.Collections.Generic.List[object]]::new()
 $script:NrptTemplate = $null
 $script:Handoff = $null
+$script:GpoTouched = $false
 
 $null = New-Item -ItemType Directory -Path $Output -Force
 
@@ -345,6 +346,22 @@ function Wait-Clean([int] $Seconds = 30) {
     }
 }
 
+function Restore-Clean {
+    $steps = [ordered] @{ wait = Wait-Clean }
+    $clean = $steps.wait.clean
+    if (-not $clean) {
+        $steps.paramchange = Invoke-Bounded 'sc.exe' @('control', 'dnscache', 'paramchange') 30
+        $steps.after_paramchange = Wait-Clean
+        $clean = $steps.after_paramchange.clean
+    }
+    if (-not $clean -and $script:GpoTouched) {
+        $steps.gpupdate = Invoke-Bounded 'gpupdate.exe' @('/target:computer', '/force') 120
+        $steps.after_gpupdate = Wait-Clean
+        $clean = $steps.after_gpupdate.clean
+    }
+    [ordered] @{ clean = $clean; steps = $steps }
+}
+
 function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $details = [ordered] @{}
@@ -353,7 +370,7 @@ function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
     } else {
         try {
             Remove-ProbeState
-            $details.clean_start = Wait-Clean
+            $details.clean_start = Restore-Clean
             if ($details.clean_start.clean) {
                 $out = @(& $Body $details)
                 $verdict = if ($out.Count -and $out[-1] -is [string]) { $out[-1] } else { 'HARNESS_ERROR' }
@@ -368,7 +385,7 @@ function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
         } finally {
             try {
                 Remove-ProbeState
-                $details.clean_end = Wait-Clean
+                $details.clean_end = Restore-Clean
             } catch {
                 $details.cleanup_error = "$_"
             }
@@ -532,6 +549,7 @@ try {
         if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
         $d.policy_before = Get-NrptPolicy
         $d.created_gpo_paths = Add-TrackedKey $GpoNrpt
+        $script:GpoTouched = $true
         $gpoRule = @(
             @{ name = 'Version'; kind = 'DWord'; data = 2 }
             @{ name = 'ConfigOptions'; kind = 'DWord'; data = 8 }
@@ -742,7 +760,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
     $summary = @(
         "### App routing probe on $($environment.os) build $($environment.build)"
         ''
-        'A green job means the probe ran, not that the design premises hold: each verdict is a finding to read against the design. Only `HARNESS_ERROR` and `SKIPPED_DEADLINE` turn the job red.'
+        'A green job means the probe ran, not that the design premises hold: each verdict is a finding to read against the design. Only `HARNESS_ERROR`, `SKIPPED_DEADLINE` and `INCONCLUSIVE_DIRTY_START` turn the job red.'
         ''
         '| Case | Verdict | Elapsed ms |'
         '|---|---|---|'
@@ -751,5 +769,5 @@ if ($env:GITHUB_STEP_SUMMARY) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary + '')
 }
 
-if ($script:Cases | Where-Object { $_.verdict -in 'HARNESS_ERROR', 'SKIPPED_DEADLINE' }) { exit 1 }
+if ($script:Cases | Where-Object { $_.verdict -in 'HARNESS_ERROR', 'SKIPPED_DEADLINE', 'INCONCLUSIVE_DIRTY_START' }) { exit 1 }
 exit 0
