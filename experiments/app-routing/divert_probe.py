@@ -100,10 +100,12 @@ def probe(dll_path, address, port, timeout):
         result["connect"] = connect(address, port, timeout)
         result["syn_seen"] = seen.wait(timeout)
     finally:
-        dll.WinDivertShutdown(handle, SHUTDOWN_BOTH)
-        reader.join(2)
-        dll.WinDivertClose(handle)
-    return result
+        result["shutdown_ok"] = bool(dll.WinDivertShutdown(handle, SHUTDOWN_BOTH))
+        reader.join(5)
+        result["reader_alive"] = reader.is_alive()
+        if not result["reader_alive"]:
+            dll.WinDivertClose(handle)
+    return dict(result, packets=list(result["packets"]))
 
 
 def main():
