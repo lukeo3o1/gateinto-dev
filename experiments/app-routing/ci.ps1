@@ -28,6 +28,7 @@ $script:Responders = [System.Collections.Generic.List[object]]::new()
 $script:CreatedKeys = [System.Collections.Generic.List[string]]::new()
 $script:SetValues = [System.Collections.Generic.List[object]]::new()
 $script:NrptTemplate = $null
+$script:Handoff = $null
 
 $null = New-Item -ItemType Directory -Path $Output -Force
 
@@ -117,7 +118,46 @@ function Add-ProbeRule {
     Add-DnsClientNrptRule -Namespace $Name -NameServers $ResponderAddress -Comment $Comment
 }
 
+function Remove-HandoffState {
+    $state = $script:Handoff
+    if (-not $state) { return }
+    if ($state.Task) {
+        $null = Invoke-Bounded 'schtasks.exe' @('/end', '/tn', $state.Task) 30
+        $null = Invoke-Bounded 'schtasks.exe' @('/delete', '/tn', $state.Task, '/f') 30
+    }
+    foreach ($process in $state.Processes) {
+        if (-not $process.HasExited) { try { Stop-Process -Id $process.Id -Force } catch { } }
+    }
+    if ($state.Dir) {
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { "$($_.CommandLine)".Contains($state.Dir) } | ForEach-Object {
+            try { Stop-Process -Id $_.ProcessId -Force } catch { }
+        }
+    }
+    if ($state.User) {
+        $account = Get-LocalUser -Name $state.User -ErrorAction SilentlyContinue
+        if ($account) {
+            Remove-LocalUser -Name $state.User
+            Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $account.SID.Value } | ForEach-Object {
+                try { Remove-CimInstance -InputObject $_ } catch { Write-Warning "remove profile $($_.LocalPath): $_" }
+            }
+        }
+    }
+    if ($state.Dir -and (Test-Path -LiteralPath $state.Dir)) { Remove-Item -LiteralPath $state.Dir -Recurse -Force }
+    $script:Handoff = $null
+}
+
+function Wait-LogEvent([string] $Path, [string] $EventName, [int] $Seconds) {
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $found = @(Read-JsonLines $Path | Where-Object { $_.event -eq $EventName })
+        if ($found.Count) { return $found[-1] }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $until)
+    $null
+}
+
 function Remove-ProbeState {
+    try { Remove-HandoffState } catch { Write-Warning "hand-off cleanup: $_" }
     Stop-Responders
     foreach ($rule in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq $Comment })) {
         try { Remove-DnsClientNrptRule -Name $rule.Name -Force } catch { Write-Warning "remove NRPT rule $($rule.Name): $_" }
@@ -572,6 +612,102 @@ try {
         elseif ($classes -contains 'fake') { 'UNEXPECTED_FAKE' }
         elseif ($outcomes -contains 'timeout') { 'FAIL_CLOSED_TIMEOUT' }
         else { 'FAIL_CLOSED' }
+    }
+
+    Invoke-Case 'socket-handoff' 180 {
+        param($d)
+        $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $script:Handoff = [ordered] @{ Dir = $null; Task = $null; User = $null; Processes = [System.Collections.Generic.List[object]]::new() }
+        $dir = Join-Path $env:SystemDrive "gateinto-handoff-$suffix"
+        $null = New-Item -ItemType Directory -Path $dir
+        $script:Handoff.Dir = $dir
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'handoff.py') -Destination $dir
+        $probeScript = Join-Path $dir 'handoff.py'
+        $senderLog = Join-Path $dir 'sender.log'
+        $receiverLog = Join-Path $dir 'receiver.log'
+
+        $user = "gtho$suffix"
+        $password = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char] $_ }) + 'aA1!'
+        $secret = ConvertTo-SecureString $password -AsPlainText -Force
+        try {
+            $null = New-LocalUser -Name $user -Password $secret -AccountNeverExpires -PasswordNeverExpires -Description 'Gateinto socket hand-off probe'
+            $script:Handoff.User = $user
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+        } catch {
+            $d.user_error = "$_"
+            return 'INCONCLUSIVE_USER'
+        }
+        $d.user = $user
+        $d.user_in_administrators = try { [bool] @(Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object { $_.Name -like "*\$user" }).Count } catch { "unknown: $_" }
+        $d.icacls = Invoke-Bounded 'icacls.exe' @($dir, '/grant', "${user}:(OI)(CI)M", '/grant', '*S-1-5-18:(OI)(CI)F') 30
+        $d.seclogon = "$((Get-Service seclogon).Status)"
+
+        try {
+            $credential = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
+            $receiver = Start-Process -FilePath $Python -ArgumentList @($probeScript, 'receiver', '--dir', $dir) -Credential $credential -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+            $script:Handoff.Processes.Add($receiver)
+        } catch {
+            $d.receiver_start_error = "$_"
+            return 'INCONCLUSIVE_RECEIVER_START'
+        }
+        $started = Wait-LogEvent $receiverLog 'started' 20
+        if (-not $started -or -not (Test-Path -LiteralPath (Join-Path $dir 'receiver.pid'))) {
+            $d.receiver_exited = $receiver.HasExited
+            $d.receiver_exit_code = try { if ($receiver.HasExited) { $receiver.ExitCode } else { $null } } catch { "unknown: $_" }
+            $d.receiver_log = @(Read-JsonLines $receiverLog)
+            return 'INCONCLUSIVE_RECEIVER_START'
+        }
+        $d.receiver_integrity = $started.integrity
+        $d.receiver_whoami = $started.whoami
+
+        $task = "GateintoHandoffProbe-$suffix"
+        $script:Handoff.Task = $task
+        $command = "`"$Python`" `"$probeScript`" sender --dir `"$dir`""
+        $d.task_command_length = $command.Length
+        $d.task_create = Invoke-Bounded 'schtasks.exe' @('/create', '/tn', $task, '/ru', 'SYSTEM', '/sc', 'once', '/st', '23:59', '/rl', 'HIGHEST', '/tr', $command, '/f') 30
+        if ($d.task_create.exit_code -ne 0) { return 'INCONCLUSIVE_TASK' }
+        $d.task_run = Invoke-Bounded 'schtasks.exe' @('/run', '/tn', $task) 30
+        if ($d.task_run.exit_code -ne 0) { return 'INCONCLUSIVE_TASK' }
+        $senderStarted = Wait-LogEvent $senderLog 'started' 30
+        $listening = Wait-LogEvent $senderLog 'listening' 10
+        if (-not $listening) {
+            $d.task_query = Invoke-Bounded 'schtasks.exe' @('/query', '/tn', $task, '/v', '/fo', 'list') 30
+            $d.sender_log = @(Read-JsonLines $senderLog)
+            return 'INCONCLUSIVE_TASK'
+        }
+        $d.sender_integrity = $senderStarted.integrity
+        $d.sender_whoami = $senderStarted.whoami
+        $d.port = $listening.port
+
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try {
+            if (-not $client.ConnectAsync('127.0.0.1', [int] $listening.port).Wait(10000)) { throw 'connect timed out' }
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 60000
+            $stream.Write([System.Text.Encoding]::ASCII.GetBytes('ping'), 0, 4)
+            $buffer = [byte[]]::new(4)
+            $read = 0
+            while ($read -lt 4) {
+                $count = $stream.Read($buffer, $read, 4 - $read)
+                if ($count -le 0) { break }
+                $read += $count
+            }
+            $d.client_received = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+        } catch {
+            $d.client_error = $_.Exception.GetBaseException().Message
+        } finally {
+            $client.Dispose()
+        }
+
+        $result = Wait-LogEvent $receiverLog 'result' 30
+        $null = Wait-LogEvent $senderLog 'finished' 10
+        $d.receiver_log = @(Read-JsonLines $receiverLog | ForEach-Object { $_.Remove('whoami'); $_ })
+        $d.sender_log = @(Read-JsonLines $senderLog | ForEach-Object { $_.Remove('whoami'); $_ })
+        $mode = if ($result) { $result.mode } else { $null }
+        $d.receiver_mode = $mode
+        if ($d.Contains('client_received') -and $d.client_received -eq 'pong' -and $mode -eq 'iocp') { 'HANDOFF_OK_IOCP' }
+        elseif ($d.Contains('client_received') -and $d.client_received -eq 'pong' -and $mode -eq 'blocking') { 'HANDOFF_OK_NO_IOCP' }
+        else { 'HANDOFF_FAILED' }
     }
 
     Invoke-Case 'divert-fake-range' 90 {
