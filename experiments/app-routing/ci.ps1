@@ -468,7 +468,14 @@ $json
 '=== APP-ROUTING AGGREGATE END ==='
 
 if ($env:GITHUB_STEP_SUMMARY) {
-    $summary = @("### App routing probe on $($environment.os) build $($environment.build)", '', '| Case | Verdict | Elapsed ms |', '|---|---|---|')
+    $summary = @(
+        "### App routing probe on $($environment.os) build $($environment.build)"
+        ''
+        'A green job means the probe ran, not that the design premises hold: each verdict is a finding to read against the design. Only `HARNESS_ERROR` and `SKIPPED_DEADLINE` turn the job red.'
+        ''
+        '| Case | Verdict | Elapsed ms |'
+        '|---|---|---|'
+    )
     $summary += $script:Cases | ForEach-Object { "| ``$($_.name)`` | ``$($_.verdict)`` | $($_.elapsed_ms) |" }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary + '')
 }
