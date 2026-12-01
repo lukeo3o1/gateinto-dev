@@ -296,7 +296,7 @@ try {
         $d.cache = Get-CacheEntries
         Remove-DnsClientNrptRule -Name (Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $Comment }).Name -Force
         $d.after_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
-        $d.responder_queries = Get-ResponderQueries $dns
+        $d.responder_queries = @(Get-ResponderQueries $dns)
         if ($d.resolve_dnsname.matched -and $d.dotnet.matched) { 'RESOLVED_FAKE' }
         elseif ($d.resolve_dnsname.matched -or $d.dotnet.matched) { 'PARTIAL' }
         else { 'NOT_EFFECTIVE' }
@@ -326,7 +326,7 @@ try {
         if ($d.step_cache_clear.matched) { return 'EFFECTIVE_AFTER_CACHE_CLEAR' }
         $d.paramchange = Invoke-Bounded 'sc.exe' @('control', 'dnscache', 'paramchange') 30
         $d.step_paramchange = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 10
-        $d.responder_queries = Get-ResponderQueries $dns
+        $d.responder_queries = @(Get-ResponderQueries $dns)
         if ($d.step_paramchange.matched) { 'EFFECTIVE_AFTER_PARAMCHANGE' } else { 'NOT_EFFECTIVE' }
     }
 
@@ -340,9 +340,9 @@ try {
         Add-ProbeRule
         $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
-        $before = (Get-ResponderQueries $dns).Count
+        $before = @(Get-ResponderQueries $dns).Count
         $d.explicit = Resolve-Bounded -Server $d.server -DnsOnly
-        $d.responder_queries_during_explicit = (Get-ResponderQueries $dns).Count - $before
+        $d.responder_queries_during_explicit = @(Get-ResponderQueries $dns).Count - $before
         switch ($d.explicit.class) {
             'real' { 'BYPASSES_NRPT' }
             'fake' { 'FOLLOWS_NRPT' }
