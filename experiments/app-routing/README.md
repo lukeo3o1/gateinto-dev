@@ -19,16 +19,16 @@ The message builders and the packet parser have unit tests that run on Linux:
 ## Cases
 
 Each case starts its own responder and rules and removes NRPT rules, registry keys and processes when it ends,
-whatever the outcome. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 13
+whatever the outcome. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 14
 minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cache before each attempt unless noted.
 
 | Case | Question | Verdicts |
 |---|---|---|
 | `nrpt-loopback` | Does `Add-DnsClientNrptRule` with `127.53.0.1` make `Resolve-DnsName` and `System.Net.Dns` return the fake address, and how fast? Also records the AAAA answer, the cache entries and TTLs, the registry values the cmdlet wrote, and how fast removal takes effect. | `RESOLVED_FAKE`, `PARTIAL` (one API only), `NOT_EFFECTIVE` |
 | `nrpt-registry` | Does a rule written directly under `Dnscache\Parameters\DnsPolicyConfig` (values copied from `nrpt-loopback`) take effect, and after which step: none (10 s wait, cache not cleared), `Clear-DnsClientCache`, `sc control dnscache paramchange`? | `EFFECTIVE_WITHOUT_RELOAD`, `EFFECTIVE_AFTER_CACHE_CLEAR`, `EFFECTIVE_AFTER_PARAMCHANGE`, `NOT_EFFECTIVE` |
-| `nrpt-dead-server` | With a rule and no responder, does resolution fail (fail closed) or fall back to the interface servers (fail open)? | `FAIL_CLOSED`, `FAIL_CLOSED_TIMEOUT` (no answer within 30 s), `FAIL_OPEN`, `UNEXPECTED_FAKE`, `INCONCLUSIVE_NO_BASELINE` (the name did not resolve without the rule) |
 | `explicit-server-bypass` | With the rule active, does `Resolve-DnsName -Server <interface DNS server> -DnsOnly` return the real address? | `BYPASSES_NRPT`, `FOLLOWS_NRPT`, `NO_ANSWER`, `NO_INTERFACE_SERVER`, `INCONCLUSIVE_RULE_NOT_EFFECTIVE` |
 | `gpo-nrpt-precedence` | Does a Group Policy NRPT rule for an unrelated namespace (`.gpo-probe.invalid`) make Dnscache ignore the local rule, after a cache clear or after `gpupdate /target:computer /force`? Also records `Get-DnsClientNrptPolicy` and whether the local rule works again once the policy rule is removed. | `LOCAL_IGNORED_ON_CACHE_CLEAR`, `LOCAL_IGNORED_AFTER_GPUPDATE`, `LOCAL_STILL_EFFECTIVE`, `INCONCLUSIVE_RULE_NOT_EFFECTIVE` |
+| `nrpt-dead-server` | With a rule that has just resolved through the responder, and the responder then stopped (no UDP listener on `127.53.0.1:53`), does resolution fail (fail closed) or fall back to the interface servers (fail open)? Runs last among the DNS cases. | `FAIL_CLOSED`, `FAIL_CLOSED_TIMEOUT` (no answer within 30 s), `FAIL_OPEN`, `UNEXPECTED_FAKE`, `INCONCLUSIVE_NO_BASELINE` (the name did not resolve without the rule), `INCONCLUSIVE_RULE_NOT_EFFECTIVE`, `INCONCLUSIVE_RESPONDER_STILL_LISTENING` |
 | `divert-fake-range` | Is the SYN to `198.18.0.7:443` seen at WinDivert's NETWORK layer with only the default route covering it? Records `Find-NetRoute`. | `SYN_SEEN`, `SYN_NOT_SEEN`, `OPEN_FAILED`, `NOT_RUN_NO_WINDIVERT` |
 
 ## Evidence

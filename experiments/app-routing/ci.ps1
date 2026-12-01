@@ -3,7 +3,7 @@
 param(
     [string] $WinDivert = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'windivert'),
     [string] $Output = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'app-routing-results'),
-    [int] $BudgetSeconds = 780
+    [int] $BudgetSeconds = 840
 )
 
 $ErrorActionPreference = 'Stop'
@@ -330,26 +330,6 @@ try {
         if ($d.step_paramchange.matched) { 'EFFECTIVE_AFTER_PARAMCHANGE' } else { 'NOT_EFFECTIVE' }
     }
 
-    Invoke-Case 'nrpt-dead-server' 120 {
-        param($d)
-        Clear-DnsClientCache
-        $d.baseline = Resolve-Bounded
-        Add-ProbeRule
-        $d.udp_listeners = @(Get-NetUDPEndpoint -LocalAddress $ResponderAddress -ErrorAction SilentlyContinue | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort) pid $($_.OwningProcess)" })
-        Clear-DnsClientCache
-        $d.resolve_dnsname = Resolve-Bounded -TimeoutSeconds 30
-        Clear-DnsClientCache
-        $d.dotnet = Resolve-Dotnet -TimeoutSeconds 30
-        $d.cache = Get-CacheEntries
-        $classes = @($d.resolve_dnsname.class, $d.dotnet.class)
-        $outcomes = @($d.resolve_dnsname.outcome, $d.dotnet.outcome)
-        if ($d.baseline.class -ne 'real') { 'INCONCLUSIVE_NO_BASELINE' }
-        elseif ($classes -contains 'real') { 'FAIL_OPEN' }
-        elseif ($classes -contains 'fake') { 'UNEXPECTED_FAKE' }
-        elseif ($outcomes -contains 'timeout') { 'FAIL_CLOSED_TIMEOUT' }
-        else { 'FAIL_CLOSED' }
-    }
-
     Invoke-Case 'explicit-server-bypass' 90 {
         param($d)
         $interface = Get-InterfaceDnsServer
@@ -402,6 +382,36 @@ try {
         Remove-Item -LiteralPath "$GpoNrpt\$ProbeKey" -Recurse -Force
         $d.restored_after_gpo_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         $verdict
+    }
+
+    Invoke-Case 'nrpt-dead-server' 150 {
+        param($d)
+        Clear-DnsClientCache
+        $d.baseline = Resolve-Bounded
+        $null = Start-Responder
+        Add-ProbeRule
+        $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
+        if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
+        Stop-Responders
+        $until = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            $d.udp_listeners = @(Get-NetUDPEndpoint -LocalAddress $ResponderAddress -LocalPort 53 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort) pid $($_.OwningProcess)" })
+            if (-not $d.udp_listeners.Count) { break }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $until)
+        if ($d.udp_listeners.Count) { return 'INCONCLUSIVE_RESPONDER_STILL_LISTENING' }
+        Clear-DnsClientCache
+        $d.resolve_dnsname = Resolve-Bounded -TimeoutSeconds 30
+        Clear-DnsClientCache
+        $d.dotnet = Resolve-Dotnet -TimeoutSeconds 30
+        $d.cache = Get-CacheEntries
+        $classes = @($d.resolve_dnsname.class, $d.dotnet.class)
+        $outcomes = @($d.resolve_dnsname.outcome, $d.dotnet.outcome)
+        if ($d.baseline.class -ne 'real') { 'INCONCLUSIVE_NO_BASELINE' }
+        elseif ($classes -contains 'real') { 'FAIL_OPEN' }
+        elseif ($classes -contains 'fake') { 'UNEXPECTED_FAKE' }
+        elseif ($outcomes -contains 'timeout') { 'FAIL_CLOSED_TIMEOUT' }
+        else { 'FAIL_CLOSED' }
     }
 
     Invoke-Case 'divert-fake-range' 90 {
