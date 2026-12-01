@@ -358,7 +358,7 @@ try {
 
     Invoke-Case 'gpo-nrpt-precedence' 240 {
         param($d)
-        $null = Start-Responder
+        $dns = Start-Responder
         Add-ProbeRule
         $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
@@ -368,7 +368,7 @@ try {
         while (-not (Test-Path -LiteralPath $path)) { $missing.Insert(0, $path); $path = Split-Path -Path $path -Parent }
         $script:CreatedGpoPaths.AddRange($missing)
         $d.created_gpo_paths = @($missing)
-        Set-RegistryRule "$GpoNrpt\$ProbeKey" @(
+        $gpoRule = @(
             @{ name = 'Version'; kind = 'DWord'; data = 2 }
             @{ name = 'ConfigOptions'; kind = 'DWord'; data = 8 }
             @{ name = 'Name'; kind = 'MultiString'; data = [string[]] @('.gpo-probe.invalid') }
@@ -376,16 +376,35 @@ try {
             @{ name = 'IPSECCARestriction'; kind = 'String'; data = '' }
             @{ name = 'Comment'; kind = 'String'; data = 'Gateinto-gpo-probe' }
         )
-        $d.after_cache_clear = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
-        $verdict = 'LOCAL_IGNORED_ON_CACHE_CLEAR'
-        if (-not $d.after_cache_clear.matched) {
+        Set-RegistryRule "$GpoNrpt\$ProbeKey" $gpoRule
+        $measure = {
+            $before = @(Get-ResponderQueries $dns).Count
+            $wait = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
+            $wait.responder_alive = -not $dns.Process.HasExited
+            $wait.responder_queries_before = $before
+            $wait.responder_queries_after = @(Get-ResponderQueries $dns).Count
+            $wait.gpo_key_present = Test-Path -LiteralPath "$GpoNrpt\$ProbeKey"
+            $wait
+        }
+        $judge = {
+            param($Wait, [string] $Ignored)
+            if (-not $Wait.gpo_key_present) { 'INCONCLUSIVE_GPO_KEY_REMOVED' }
+            elseif (-not $Wait.responder_alive) { 'INCONCLUSIVE_RESPONDER_DIED' }
+            elseif ($Wait.matched) { $Ignored }
+            else { $null }
+        }
+        $d.after_cache_clear = & $measure
+        $verdict = & $judge $d.after_cache_clear 'LOCAL_IGNORED_ON_CACHE_CLEAR'
+        if (-not $verdict) {
             $d.gpupdate = Invoke-Bounded 'gpupdate.exe' @('/target:computer', '/force') 120
             $d.gpo_key_after_gpupdate = Test-Path -LiteralPath "$GpoNrpt\$ProbeKey"
-            $d.after_gpupdate = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'real' -Seconds 15
-            $verdict = if ($d.after_gpupdate.matched) { 'LOCAL_IGNORED_AFTER_GPUPDATE' } else { 'LOCAL_STILL_EFFECTIVE' }
+            if (-not $d.gpo_key_after_gpupdate) { Set-RegistryRule "$GpoNrpt\$ProbeKey" $gpoRule }
+            $d.gpo_key_rewritten = -not $d.gpo_key_after_gpupdate
+            $d.after_gpupdate = & $measure
+            $verdict = (& $judge $d.after_gpupdate 'LOCAL_IGNORED_AFTER_GPUPDATE') ?? 'LOCAL_STILL_EFFECTIVE'
         }
         $d.policy_with_gpo = Get-NrptPolicy
-        Remove-Item -LiteralPath "$GpoNrpt\$ProbeKey" -Recurse -Force
+        if (Test-Path -LiteralPath "$GpoNrpt\$ProbeKey") { Remove-Item -LiteralPath "$GpoNrpt\$ProbeKey" -Recurse -Force }
         $d.restored_after_gpo_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         $verdict
     }
