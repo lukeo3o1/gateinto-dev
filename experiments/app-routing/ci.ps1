@@ -3,7 +3,8 @@
 param(
     [string] $WinDivert = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'windivert'),
     [string] $Output = (Join-Path ($env:RUNNER_TEMP ?? [System.IO.Path]::GetTempPath()) 'app-routing-results'),
-    [int] $BudgetSeconds = 840
+    [int] $BudgetSeconds = 840,
+    [string] $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,6 @@ $LocalNrpt = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPol
 $GpoNrpt = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig'
 $ProbeKey = '{0d6f3b8e-5a4c-4c1e-9a7b-617070726f01}'
 $Deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
-$Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 $script:Responders = [System.Collections.Generic.List[object]]::new()
 $script:CreatedGpoPaths = [System.Collections.Generic.List[string]]::new()
 $script:NrptTemplate = $null

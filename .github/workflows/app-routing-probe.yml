@@ -35,11 +35,18 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: '3.13'
+          architecture: x64
       - name: Fetch and verify WinDivert
         run: .github/scripts/fetch-windivert.ps1 -Arch x64 -Output (Join-Path $env:RUNNER_TEMP 'windivert')
       - name: Probe NRPT, the DNS responder and WinDivert
         timeout-minutes: 15
-        run: experiments/app-routing/ci.ps1
+        env:
+          PROBE_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: experiments/app-routing/ci.ps1 -Python $env:PROBE_PYTHON
       - name: Upload aggregate evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -48,5 +55,6 @@ jobs:
           path: |
             ${{ runner.temp }}/app-routing-results/aggregate.json
             ${{ runner.temp }}/app-routing-results/responder-*.log
+            ${{ runner.temp }}/app-routing-results/responder-*.log.err
           if-no-files-found: warn
           retention-days: 14
