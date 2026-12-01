@@ -351,6 +351,14 @@ See [install.md](install.md).
   status` says whether this machine can run them. The Sessions page's Start
   browser, the tray flyout and `gateinto://` links always start proxy
   sessions.
+- `refused a transparent connection from the agent itself: ...` in the
+  agent's log: the agent's own traffic carries the transparent DSCP, so
+  its upstream connections come back to it and fail. A likely cause is a
+  job around the agent that tags its traffic, for example when a program
+  running in a transparent session started it; a QoS policy that marks
+  the agent's traffic with the same DSCP is another possible cause. Stop
+  the agent and start it outside that job, or set another
+  `[transparent] dscp`, which also helps against such a policy.
 - `refusing to delete the device key without confirmation: no terminal ...`:
   `reset` was run from a script. Pass `--confirm-spki` with the first 16 or
   more hex digits of `spki-sha256` from `gateinto status`.

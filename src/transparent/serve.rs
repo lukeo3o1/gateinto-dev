@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -64,6 +65,7 @@ pub(crate) async fn serve<K, J, A>(
         generation,
         attribution,
         handshake_timeout,
+        own_connection_warned: AtomicBool::new(false),
     });
     run(listener, dispatcher, reflectable, shutdown).await;
 }
@@ -210,6 +212,7 @@ struct Dispatcher<K, J, A> {
     generation: Generation,
     attribution: Arc<A>,
     handshake_timeout: Duration,
+    own_connection_warned: AtomicBool,
 }
 
 impl<K, J, A> Dispatcher<K, J, A>
@@ -231,11 +234,26 @@ where
             ..
         } = match self.attribute(peer, local, permit).await {
             Ok(found) => found,
-            Err(denial) => return refused(&denial),
+            Err(denial) => return self.log_refusal(&denial),
         };
         let target = Authority::from(destination);
         if !stream.adopt(&self.state, self.generation, &session, target) {
             debug!("refused a transparent connection: its session has closed or cannot take it");
+        }
+    }
+
+    fn log_refusal(&self, denial: &Denial) {
+        if *denial == Denial::OwnConnection
+            && !self.own_connection_warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                denial = denial.kind(),
+                "refused a transparent connection from the agent itself: its traffic carries the \
+                 transparent DSCP, possibly set by a job around the agent or a QoS policy; start \
+                 the agent outside that job, or change [transparent] dscp"
+            );
+        } else {
+            refused(denial);
         }
     }
 
@@ -401,6 +419,7 @@ mod tests {
             generation,
             attribution: Arc::new(Fake(attribution)),
             handshake_timeout: handshake,
+            own_connection_warned: AtomicBool::new(false),
         });
         listening(|listener, stopped| {
             run(listener, dispatcher, reflectable, async {
@@ -806,6 +825,37 @@ mod tests {
             served.stop().await;
             assert!(adopter.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn the_agents_own_connections_are_reset_and_warned_about_once() {
+        let logs = crate::test_logs::capture();
+        let state = running();
+        let mut adopter = session(&state, 1, 4);
+        let served = serve_with(&state, |_, _, _| Err(Denial::OwnConnection), LONG).await;
+        for _ in 0..3 {
+            let mut client = served.connect().await;
+            assert_reset(&mut client).await;
+        }
+        served.stop().await;
+        assert!(adopter.try_recv().is_err());
+
+        let warned = logs.lines(" WARN ");
+        assert_eq!(warned.len(), 1, "{:?}", logs.lines(""));
+        for part in [
+            "own-connection",
+            "a job around the agent or a QoS policy",
+            "outside",
+            "[transparent] dscp",
+        ] {
+            assert!(warned[0].contains(part), "{warned:?}");
+        }
+        let refused = logs.lines(" DEBUG ");
+        assert_eq!(refused.len(), 2, "{:?}", logs.lines(""));
+        assert!(
+            refused.iter().all(|line| line.contains("own-connection")),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

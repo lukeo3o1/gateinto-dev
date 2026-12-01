@@ -83,7 +83,13 @@ impl<K: Clone> Admissions<'_, K> {
         local: SocketAddr,
         tables: impl Fn(Family) -> io::Result<Vec<Row>>,
     ) -> Result<Original<K>, Denial> {
-        original(all_rows(peer, tables)?, peer, local, |pid| self.admit(pid))
+        original(
+            all_rows(peer, tables)?,
+            peer,
+            local,
+            std::process::id(),
+            |pid| self.admit(pid),
+        )
     }
 
     fn admit(&mut self, pid: u32) -> Result<K, Denial> {
@@ -416,7 +422,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_owner_outside_every_session_job_is_refused() {
+    async fn a_connection_of_the_agent_process_itself_is_refused() {
         let listener = TcpListener::bind((host(), 0)).await.unwrap();
         let server = listener.local_addr().unwrap();
         let _stream = TcpStream::connect(server).await.unwrap();
@@ -431,7 +437,7 @@ mod tests {
             far(),
             reflected_to(peer, local),
         );
-        assert_eq!(found, Err(Denial::NotInJob));
+        assert_eq!(found, Err(Denial::OwnConnection));
     }
 
     #[tokio::test(flavor = "multi_thread")]

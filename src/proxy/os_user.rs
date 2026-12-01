@@ -14,6 +14,7 @@ pub(crate) enum Denial {
     NotInJob,
     Ambiguous,
     SelfTarget,
+    OwnConnection,
     Lookup(String),
     TimedOut,
 }
@@ -26,6 +27,7 @@ impl Denial {
             Self::NotInJob => "not-in-job",
             Self::Ambiguous => "ambiguous",
             Self::SelfTarget => "self-target",
+            Self::OwnConnection => "own-connection",
             Self::Lookup(_) => "lookup",
             Self::TimedOut => "timed-out",
         }
@@ -44,6 +46,10 @@ impl fmt::Display for Denial {
             Self::SelfTarget => {
                 f.write_str("the connection is addressed to the transparent listener itself")
             }
+            Self::OwnConnection => f.write_str(
+                "the connection comes from the agent itself; its traffic carries the transparent \
+                 DSCP, possibly set by a job around the agent or a QoS policy",
+            ),
             Self::Lookup(error) => write!(f, "looking up the connection owner failed: {error}"),
             Self::TimedOut => {
                 f.write_str("the owner lookup did not finish within the handshake timeout")
@@ -150,6 +156,7 @@ pub(crate) fn original<K>(
     rows: impl IntoIterator<Item = Row>,
     peer: SocketAddr,
     local: SocketAddr,
+    agent: u32,
     mut admit: impl FnMut(u32) -> Result<K, Denial>,
 ) -> Result<Original<K>, Denial> {
     let rows: Vec<Row> = rows.into_iter().collect();
@@ -185,6 +192,9 @@ pub(crate) fn original<K>(
     }
     if pid == 0 {
         return Err(Denial::NotFound);
+    }
+    if pid == agent {
+        return Err(Denial::OwnConnection);
     }
     Ok(Original {
         pid,
@@ -544,6 +554,7 @@ pub(crate) mod tests {
     const PEER: &str = "203.0.113.7:50000";
     const LISTENER: &str = "192.168.1.10:50123";
     const DESTINATION: &str = "203.0.113.7:443";
+    const AGENT: u32 = 1;
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
@@ -555,12 +566,14 @@ pub(crate) mod tests {
     }
 
     impl Verdicts {
-        fn admit(&mut self, pid: u32) -> Result<&'static str, Denial> {
-            self.asked.push(pid);
-            self.verdicts
-                .iter()
-                .find(|(owner, _)| *owner == pid)
-                .map_or(Err(Denial::NotInJob), |(_, verdict)| verdict.clone())
+        fn admit(&mut self) -> impl FnMut(u32) -> Result<&'static str, Denial> {
+            |pid| {
+                self.asked.push(pid);
+                self.verdicts
+                    .iter()
+                    .find(|(owner, _)| *owner == pid)
+                    .map_or(Err(Denial::NotInJob), |(_, verdict)| verdict.clone())
+            }
         }
     }
 
@@ -580,7 +593,7 @@ pub(crate) mod tests {
     }
 
     fn accepted() -> Row {
-        row(LISTENER, PEER, 1)
+        row(LISTENER, PEER, AGENT)
     }
 
     #[test]
@@ -593,7 +606,7 @@ pub(crate) mod tests {
         ];
         let mut owners = admitting(&[(7, Ok("session"))]);
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", DESTINATION))
         );
         assert_eq!(owners.asked, [7]);
@@ -603,13 +616,13 @@ pub(crate) mod tests {
     fn without_a_client_row_the_connection_is_not_found() {
         let mut owners = admitting(&[]);
         assert_eq!(
-            original([], addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original([], addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Err(Denial::NotFound)
         );
         let mut owners = admitting(&[]);
         let rows = [accepted(), row("192.168.1.10:50001", DESTINATION, 2)];
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Err(Denial::NotFound)
         );
         assert!(owners.asked.is_empty());
@@ -623,7 +636,7 @@ pub(crate) mod tests {
         ] {
             let rows = [accepted(), row(CLIENT, DESTINATION, 7), competing];
             assert_eq!(
-                original::<()>(rows, addr(PEER), addr(LISTENER), |_| panic!(
+                original::<()>(rows, addr(PEER), addr(LISTENER), AGENT, |_| panic!(
                     "ambiguous rows reached admission"
                 )),
                 Err(Denial::Ambiguous)
@@ -639,6 +652,7 @@ pub(crate) mod tests {
                 [accepted(), unidentified],
                 addr(PEER),
                 addr(LISTENER),
+                AGENT,
                 |_| { panic!("an unidentified client reached admission") }
             ),
             Err(Denial::NotFound)
@@ -646,7 +660,7 @@ pub(crate) mod tests {
         let rows = [accepted(), unidentified, row(CLIENT, DESTINATION, 7)];
         for rows in [rows, [rows[0], rows[2], rows[1]]] {
             assert_eq!(
-                original::<()>(rows, addr(PEER), addr(LISTENER), |_| {
+                original::<()>(rows, addr(PEER), addr(LISTENER), AGENT, |_| {
                     panic!("ambiguous rows reached admission")
                 }),
                 Err(Denial::Ambiguous)
@@ -659,15 +673,19 @@ pub(crate) mod tests {
         for pid in [0, 9] {
             let closed = in_state(row(CLIENT, "203.0.113.7:80", pid), TcpState::TimeWait);
             assert_eq!(
-                original::<()>([accepted(), closed], addr(PEER), addr(LISTENER), |_| {
-                    panic!("a time-wait row reached admission")
-                }),
+                original::<()>(
+                    [accepted(), closed],
+                    addr(PEER),
+                    addr(LISTENER),
+                    AGENT,
+                    |_| { panic!("a time-wait row reached admission") }
+                ),
                 Err(Denial::NotFound)
             );
             let rows = [accepted(), closed, row(CLIENT, DESTINATION, 7)];
             let mut owners = admitting(&[(7, Ok("session"))]);
             assert_eq!(
-                original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+                original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
                 Ok(found(7, "session", DESTINATION))
             );
             assert_eq!(owners.asked, [7]);
@@ -685,7 +703,7 @@ pub(crate) mod tests {
                 ] {
                     let mut owners = admitting(&[(7, Ok("session")), (9, Err(refusal.clone()))]);
                     assert_eq!(
-                        original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+                        original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
                         Err(Denial::Ambiguous),
                         "{rows:?}"
                     );
@@ -710,7 +728,8 @@ pub(crate) mod tests {
                     [accepted(), row(CLIENT, DESTINATION, 7)],
                     addr(PEER),
                     addr(LISTENER),
-                    |pid| owners.admit(pid)
+                    AGENT,
+                    owners.admit()
                 ),
                 Err(denial)
             );
@@ -719,12 +738,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_connection_of_the_agent_itself_is_refused_before_admission() {
+        let rows = [accepted(), row(CLIENT, DESTINATION, AGENT)];
+        assert_eq!(
+            original::<()>(rows, addr(PEER), addr(LISTENER), AGENT, |_| {
+                panic!("the agent's own connection reached admission")
+            }),
+            Err(Denial::OwnConnection)
+        );
+    }
+
+    #[test]
     fn the_client_row_must_have_the_accepted_local_address_and_the_peer_address() {
         let mut owners = admitting(&[(7, Ok("session"))]);
         let elsewhere = "192.168.1.11:50123";
-        let rows = [row(elsewhere, PEER, 1), row(CLIENT, DESTINATION, 7)];
+        let rows = [row(elsewhere, PEER, AGENT), row(CLIENT, DESTINATION, 7)];
         assert_eq!(
-            original(rows, addr(PEER), addr(elsewhere), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(elsewhere), AGENT, owners.admit()),
             Err(Denial::NotFound)
         );
         for rows in [
@@ -734,7 +764,7 @@ pub(crate) mod tests {
         ] {
             let mut owners = admitting(&[(7, Ok("session"))]);
             assert_eq!(
-                original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+                original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
                 Err(Denial::NotFound),
                 "{rows:?}"
             );
@@ -749,9 +779,13 @@ pub(crate) mod tests {
             ("[::ffff:203.0.113.7]:50000", "[::ffff:192.168.1.10]:50123"),
         ] {
             let mut owners = admitting(&[(7, Ok("session"))]);
-            let matched = original([accepted(), mapped], addr(peer), addr(local), |pid| {
-                owners.admit(pid)
-            })
+            let matched = original(
+                [accepted(), mapped],
+                addr(peer),
+                addr(local),
+                AGENT,
+                owners.admit(),
+            )
             .unwrap();
             assert_eq!(matched.destination, addr(DESTINATION));
             assert!(matched.destination.is_ipv4());
@@ -778,10 +812,11 @@ pub(crate) mod tests {
             let mut owners = admitting(&[(7, Ok("session"))]);
             assert_eq!(
                 original(
-                    [row(client, remote, 7), row(listener, peer, 1)],
+                    [row(client, remote, 7), row(listener, peer, AGENT)],
                     addr(peer),
                     addr(listener),
-                    |pid| owners.admit(pid)
+                    AGENT,
+                    owners.admit()
                 ),
                 Err(Denial::SelfTarget),
                 "{client}"
@@ -790,7 +825,7 @@ pub(crate) mod tests {
         let mut owners = admitting(&[(7, Ok("session"))]);
         let rows = [accepted(), row(CLIENT, "203.0.113.7:50123", 7)];
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", "203.0.113.7:50123"))
         );
     }
@@ -827,13 +862,14 @@ pub(crate) mod tests {
             ),
         ] {
             let mut owners = admitting(&[(7, Ok("session"))]);
-            let listening = row(LISTENER, peer, 1);
+            let listening = row(LISTENER, peer, AGENT);
             assert_eq!(
                 original(
                     rows.into_iter().chain([listening]),
                     addr(peer),
                     addr(LISTENER),
-                    |pid| owners.admit(pid)
+                    AGENT,
+                    owners.admit()
                 ),
                 Err(Denial::SelfTarget),
                 "{rows:?}"
@@ -850,8 +886,7 @@ pub(crate) mod tests {
         ] {
             let mut owners = admitting(&[(7, Ok("session"))]);
             assert_eq!(
-                original([in_job], addr(peer), addr(LISTENER), |pid| owners
-                    .admit(pid)),
+                original([in_job], addr(peer), addr(LISTENER), AGENT, owners.admit()),
                 Err(Denial::NotFound),
                 "{peer}"
             );
@@ -864,7 +899,7 @@ pub(crate) mod tests {
         let rows = [row(LISTENER, PEER, 0), row(CLIENT, DESTINATION, 7)];
         let mut owners = admitting(&[(7, Ok("session"))]);
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Err(Denial::NotFound)
         );
         assert!(owners.asked.is_empty());
@@ -881,7 +916,7 @@ pub(crate) mod tests {
             let rows = [in_state(accepted(), state), row(CLIENT, DESTINATION, 7)];
             let mut owners = admitting(&[(7, Ok("session"))]);
             assert_eq!(
-                original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+                original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
                 expected,
                 "{state:?}"
             );
@@ -900,10 +935,10 @@ pub(crate) mod tests {
         ] {
             for pid in [0, 9] {
                 let dialer = in_state(row(peer, LISTENER, pid), state);
-                let rows = [row(LISTENER, peer, 1), in_job, dialer];
+                let rows = [row(LISTENER, peer, AGENT), in_job, dialer];
                 let mut owners = admitting(&[(7, Ok("session"))]);
                 assert_eq!(
-                    original(rows, addr(peer), addr(LISTENER), |pid| owners.admit(pid)),
+                    original(rows, addr(peer), addr(LISTENER), AGENT, owners.admit()),
                     Err(Denial::SelfTarget),
                     "{state:?} {pid}"
                 );
@@ -920,7 +955,7 @@ pub(crate) mod tests {
         let mut owners = admitting(&[(7, Ok("session"))]);
         let (peer, listener) = (addr("127.0.0.1:50000"), addr("127.0.0.1:50123"));
         assert_eq!(
-            original(shared, peer, listener, |pid| owners.admit(pid)),
+            original(shared, peer, listener, AGENT, owners.admit()),
             Err(Denial::SelfTarget)
         );
         assert!(owners.asked.is_empty());
@@ -932,7 +967,7 @@ pub(crate) mod tests {
             let mut owners = admitting(&[(7, Ok("session"))]);
             let rows = [row(CLIENT, remote, 7)];
             assert_eq!(
-                original(rows, addr(peer), addr(LISTENER), |pid| owners.admit(pid)),
+                original(rows, addr(peer), addr(LISTENER), AGENT, owners.admit()),
                 Err(Denial::SelfTarget),
                 "{peer}"
             );
@@ -949,7 +984,7 @@ pub(crate) mod tests {
         ];
         let mut owners = admitting(&[(7, Ok("session"))]);
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", DESTINATION))
         );
         assert_eq!(owners.asked, [7]);
@@ -958,34 +993,34 @@ pub(crate) mod tests {
     #[test]
     fn ports_match_exactly_up_to_the_boundaries() {
         let rows = [
-            row(LISTENER, "203.0.113.7:65535", 1),
+            row(LISTENER, "203.0.113.7:65535", AGENT),
             row("192.168.1.10:0", "203.0.113.7:1", 5),
             row("192.168.1.10:65535", "203.0.113.7:65535", 7),
         ];
         let mut owners = admitting(&[(5, Ok("zero")), (7, Ok("session"))]);
         let highest = addr("203.0.113.7:65535");
         assert_eq!(
-            original(rows, highest, addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, highest, addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", "203.0.113.7:65535"))
         );
         assert_eq!(owners.asked, [7]);
         let lowest = addr("203.0.113.7:1");
         let mut owners = admitting(&[(7, Ok("session"))]);
         let rows = [
-            row(LISTENER, "203.0.113.7:1", 1),
+            row(LISTENER, "203.0.113.7:1", AGENT),
             row("192.168.1.10:1", "203.0.113.7:1", 7),
         ];
         assert_eq!(
-            original(rows, lowest, addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, lowest, addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", "203.0.113.7:1"))
         );
         let mut owners = admitting(&[(7, Ok("session"))]);
         let rows = [
-            row(LISTENER, "203.0.113.7:1", 1),
+            row(LISTENER, "203.0.113.7:1", AGENT),
             row("192.168.1.10:1", "203.0.113.7:0", 7),
         ];
         assert_eq!(
-            original(rows, lowest, addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, lowest, addr(LISTENER), AGENT, owners.admit()),
             Err(Denial::NotFound)
         );
         assert!(owners.asked.is_empty());
@@ -1042,7 +1077,7 @@ pub(crate) mod tests {
         );
         let mut owners = admitting(&[(7, Ok("session"))]);
         assert_eq!(
-            original(rows, addr(PEER), addr(LISTENER), |pid| owners.admit(pid)),
+            original(rows, addr(PEER), addr(LISTENER), AGENT, owners.admit()),
             Ok(found(7, "session", DESTINATION))
         );
         assert_eq!(*asked.lock().unwrap(), [Family::V4, Family::V6]);
@@ -1150,6 +1185,10 @@ pub(crate) mod tests {
             (Denial::Ambiguous, "more than one"),
             (Denial::SelfTarget, "the transparent listener itself"),
             (
+                Denial::OwnConnection,
+                "a job around the agent or a QoS policy",
+            ),
+            (
                 Denial::Lookup("access denied".to_owned()),
                 "failed: access denied",
             ),
@@ -1170,6 +1209,7 @@ pub(crate) mod tests {
             Denial::NotInJob,
             Denial::Ambiguous,
             Denial::SelfTarget,
+            Denial::OwnConnection,
             Denial::Lookup("access denied for 192.0.2.1:443".to_owned()),
             Denial::TimedOut,
         ]
@@ -1184,6 +1224,7 @@ pub(crate) mod tests {
                 "not-in-job",
                 "ambiguous",
                 "self-target",
+                "own-connection",
                 "lookup",
                 "timed-out"
             ]

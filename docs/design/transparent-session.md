@@ -447,7 +447,15 @@ opt-in per agent-hosted browser or terminal session.**
   before UAC. Capturing the agent's own matching upstream traffic would
   disrupt its connections. `QueryInformationJobObject` with a null job
   handle reads the process's immediate job, so Windows may apply an inherited
-  tag from an outer job that this check cannot see.
+  tag from an outer job that this check cannot see. Such upstream
+  connections are reflected to the agent's own listener, where the client
+  row's owner is the agent itself: attribution refuses them before
+  admission (`OwnConnection`, kind `own-connection`), and the listener logs
+  one warning per generation naming the possible causes and the remedy
+  (start the agent outside that job, or change `[transparent] dscp`). A QoS
+  policy that marks the agent's traffic with the same DSCP is another
+  possible cause (unverified), which changing `[transparent] dscp` avoids
+  too.
 - The job tag is expected to replace any DSCP the application sets; only a
   QoS policy was tested against it (experiment 2: the job tag won over a
   DSCP 46 policy).
@@ -1158,6 +1166,10 @@ agent over the pipe and into the agent's log at `debug`, one event
   candidate makes the match ambiguous even if it would fail admission.
   A row with pid 0 can contribute to ambiguity. If it is the only
   candidate, its owner is not found.
+- A unique candidate owned by the agent's own process is refused before
+  admission (`OwnConnection`): it is the agent's upstream connection,
+  carrying the transparent DSCP, possibly from a job the agent runs in or
+  a QoS policy.
 - The unique candidate's owner must have the agent's SID and belong to
   the job of exactly one live transparent session (`IsProcessInJob`).
   Its remote port is the original destination port. The tables are read
@@ -1166,9 +1178,10 @@ agent over the pipe and into the agent's log at `debug`, one event
   agree on the owner and the destination. The lookup retries like
   `System::find`, only when no row was found or the readings disagree, and
   runs in `spawn_blocking` under the handshake deadline.
-- No row, more than one row, a direct dial, an owner outside every
-  transparent job or in several sessions' jobs, an owner of another user,
-  or a lookup error closes the connection without contacting any upstream.
+- No row, more than one row, a direct dial, the agent's own connection, an
+  owner outside every transparent job or in several sessions' jobs, an
+  owner of another user, or a lookup error closes the connection without
+  contacting any upstream.
 - This one lookup gives both the session (and so its gateway and route) and
   the original destination `R:port`, so the helper needs no data channel to
   the agent. Taking the destination from the TCP tables is untested (the
@@ -1649,7 +1662,11 @@ of the [Implementation plan](#implementation-plan)).
   `self-target` for a peer reset before any attribution), or that the
   session has closed or cannot take the stream, or that too many
   attributions are in flight; a denial's details, which may carry an OS
-  error text, are not logged.
+  error text, are not logged. The first `own-connection` refusal of a
+  listener is logged at `warn` instead, with the possible causes (a job
+  around the agent or a QoS policy) and the remedy (start the agent
+  outside that job, or change `[transparent] dscp`); later ones stay at
+  `debug`.
 
 ## Limits of the first version
 
@@ -1837,20 +1854,19 @@ row, competing rows in both orders before admission, an unidentified
 candidate alone or alongside another row, a `TIME_WAIT` row next to the
 client's row, a wrong local address or port, mapped rows (`::ffff:L:p` to
 `::ffff:R`) found in the IPv6 table, the same socket listed in both tables,
-admission failures for the unique owner, a
-process in a job that dials the listener, a direct dial from a port shared
-with an in-job client, from the same port on a second local address and
-from a closed dialer row with pid 0, a dialer row in any state, a dialer
-that reset (neither its row nor the listener's left, only the in-job row),
-a listener row with pid 0, a listener row that counts only in
-`ESTABLISHED` or `CLOSE_WAIT`, the owner of a proxied connection found
-whatever the state of its row, a loopback peer, a reflected
-connection to a remote port equal to T that is still accepted, and ports 0,
-1 and 65535; the session of exactly one job; reading both tables; the
-second reading and the retries under a deadline; the listener's port choice
-with a fake binder (an ephemeral port in range kept, one outside closed
-before the explicit draws, ports in use or excluded skipped, the attempt
-limit, other errors).
+admission failures for the unique owner, the agent's own connection refused
+before admission, a process in a job that dials the listener, a direct dial
+from a port shared with an in-job client, from the same port on a second
+local address and from a closed dialer row with pid 0, a dialer row in any
+state, a dialer that reset (neither its row nor the listener's left, only
+the in-job row), a listener row with pid 0, a listener row that counts only
+in `ESTABLISHED` or `CLOSE_WAIT`, the owner of a proxied connection found
+whatever the state of its row, a loopback peer, a reflected connection to a
+remote port equal to T that is still accepted, and ports 0, 1 and 65535;
+the session of exactly one job; reading both tables; the second reading and
+the retries under a deadline; the listener's port choice with a fake binder
+(an ephemeral port in range kept, one outside closed before the explicit
+draws, ports in use or excluded skipped, the attempt limit, other errors).
 
 Also implemented with step 4, on every platform with fake jobs and a fake
 attribution:
@@ -1906,7 +1922,9 @@ attribution:
   session's adopter with its destination as an IP-literal `Authority`,
   and the attribution sees the peer, the local address and the snapshot;
   a denial, a timeout and a panicking attribution each reset the stream
-  within the timeout and reach no session; a session that unregistered
+  within the timeout and reach no session; the agent's own connections
+  are each reset, the first one warned about once with the remedy and the
+  rest logged at `debug`; a session that unregistered
   during the attribution resets the stream; a full and a closed adopter
   hand the stream back and it is reset; beyond 64 attributions in flight a
   stream is reset at once without an attribution; shutdown ends the loop,
@@ -1937,17 +1955,19 @@ also as an i686 build under WOW64, on elevated runners):
   elevation), with a child process in a job connected to a server on the
   host's own non-loopback address: an IPv4 and a dual-stack client
   attributed to the right one of two sessions with its pid and destination;
-  a client in no given session's job and an owner outside every job refused
-  (`NotInJob`); a client that dials the listener address refused; a process
-  outside the job that binds the client's port with `SO_REUSEADDR` and dials
-  the reserved listener refused, and not found once it has reset the
-  connection; no row and a passed deadline; the tables' `dwState` values
-  mapped to `TcpState`. Without the engine no socket of the listener is
-  connected to the peer, so the cases that expect an attribution or a job
-  refusal add the row that reflection would give the listener's accepted
-  socket to the real tables. These tests listen on the host's non-loopback
-  address, so on a desktop they may make Windows Defender Firewall ask
-  whether to allow the test executable; CI is unaffected.
+  a client in no given session's job refused (`NotInJob`); a connection
+  owned by the test process itself, standing in for the agent, refused
+  before admission (`OwnConnection`); a client that dials the listener
+  address refused; a process outside the job that binds the client's port
+  with `SO_REUSEADDR` and dials the reserved listener refused, and not
+  found once it has reset the connection; no row and a passed deadline; the
+  tables' `dwState` values mapped to `TcpState`. Without the engine no
+  socket of the listener is connected to the peer, so the cases that expect
+  an attribution or a job refusal add the row that reflection would give
+  the listener's accepted socket to the real tables. These tests listen on
+  the host's non-loopback address, so on a desktop they may make Windows
+  Defender Firewall ask whether to allow the test executable; CI is
+  unaffected.
 - The host's address table (`src/transparent/serve/windows.rs`,
   implemented): it holds the address of the host's IPv4 default route as
   preferred or deprecated and no documentation address; like the dispatch

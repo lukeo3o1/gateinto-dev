@@ -793,9 +793,12 @@ Non-guarantees:
   failed start or a stop at `warn`, with error codes, exit codes and
   timeouts, never a pipe name, pid, port or path. A refused transparent
   connection is logged at `debug` with the kind of refusal only (such as
-  `not-in-job`), never an address, port, pid or OS error text. The elevated
-  helper writes no log of its own; the agent logs the helper's packet
-  counters at `debug`, as aggregates only.
+  `not-in-job`), never an address, port, pid or OS error text. A listener's
+  first refusal of the agent's own connection (`own-connection`: upstream
+  traffic of the agent that carries the transparent DSCP, possibly from a
+  job it runs in or a QoS policy) is a `warn` with the remedy instead. The
+  elevated helper writes no log of its own; the agent logs the helper's
+  packet counters at `debug`, as aggregates only.
 - **The agent's logbook.** The agent also keeps its `info`, `warn` and
   `error` events in an in-memory logbook (`src/logbook.rs`) that the GUI
   shows. It is never written to disk and is lost when the agent exits; it
