@@ -25,7 +25,8 @@ $GpoNrpt = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConf
 $ProbeKey = '{0d6f3b8e-5a4c-4c1e-9a7b-617070726f01}'
 $Deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
 $script:Responders = [System.Collections.Generic.List[object]]::new()
-$script:CreatedGpoPaths = [System.Collections.Generic.List[string]]::new()
+$script:CreatedKeys = [System.Collections.Generic.List[string]]::new()
+$script:SetValues = [System.Collections.Generic.List[object]]::new()
 $script:NrptTemplate = $null
 
 $null = New-Item -ItemType Directory -Path $Output -Force
@@ -95,6 +96,14 @@ function Stop-Responders {
     $script:Responders.Clear()
 }
 
+function Add-TrackedKey([string] $Path) {
+    $missing = [System.Collections.Generic.List[string]]::new()
+    while (-not (Test-Path -LiteralPath $Path)) { $missing.Insert(0, $Path); $Path = Split-Path -Path $Path -Parent }
+    $script:CreatedKeys.AddRange($missing)
+    foreach ($key in $missing) { $null = New-Item -Path $key }
+    @($missing)
+}
+
 function Add-ProbeRule {
     Add-DnsClientNrptRule -Namespace $Name -NameServers $ResponderAddress -Comment $Comment
 }
@@ -104,14 +113,19 @@ function Remove-ProbeState {
     foreach ($rule in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq $Comment })) {
         try { Remove-DnsClientNrptRule -Name $rule.Name -Force } catch { Write-Warning "remove NRPT rule $($rule.Name): $_" }
     }
-    foreach ($path in @("$LocalNrpt\$ProbeKey", "$GpoNrpt\$ProbeKey")) {
+    $ours = @(Get-RegistryKeys $LocalNrpt | Where-Object { $_.entries | Where-Object { $_.name -eq 'Comment' -and $_.data -eq $Comment } } | ForEach-Object { "$LocalNrpt\$($_.key)" })
+    foreach ($path in @("$LocalNrpt\$ProbeKey", "$GpoNrpt\$ProbeKey") + $ours) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
-    for ($i = $script:CreatedGpoPaths.Count - 1; $i -ge 0; $i--) {
-        $path = $script:CreatedGpoPaths[$i]
-        if ((Test-Path -LiteralPath $path) -and -not (Get-ChildItem -LiteralPath $path)) { Remove-Item -LiteralPath $path -Force }
+    foreach ($value in $script:SetValues) {
+        if (Test-Path -LiteralPath $value.Path) { Remove-ItemProperty -LiteralPath $value.Path -Name $value.Name -ErrorAction SilentlyContinue }
     }
-    $script:CreatedGpoPaths.Clear()
+    $script:SetValues.Clear()
+    for ($i = $script:CreatedKeys.Count - 1; $i -ge 0; $i--) {
+        $path = $script:CreatedKeys[$i]
+        if ((Test-Path -LiteralPath $path) -and -not (Get-ChildItem -LiteralPath $path) -and -not (Get-Item -LiteralPath $path).ValueCount) { Remove-Item -LiteralPath $path -Force }
+    }
+    $script:CreatedKeys.Clear()
     Clear-DnsClientCache
 }
 
@@ -250,6 +264,32 @@ function Get-InterfaceDnsServer {
         Select-Object -First 1
 }
 
+function Wait-Clean([int] $Seconds = 30) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $attempts = 0
+    $clean = $false
+    do {
+        $attempts++
+        Clear-DnsClientCache
+        $state = [ordered] @{
+            rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq $Comment -or $_.Name -eq $ProbeKey } | ForEach-Object { "$($_.Name)" })
+            policy = @(Get-NrptPolicy | ForEach-Object { "$($_['Namespace'])" } | Where-Object { $_ -match 'example\.com|gpo-probe' })
+            resolution = Resolve-Bounded
+        }
+        $clean = -not $state.rules.Count -and -not $state.policy.Count -and $state.resolution.class -eq 'real'
+        if ($clean) { break }
+        Start-Sleep -Milliseconds 500
+    } while ($watch.Elapsed.TotalSeconds -lt $Seconds)
+    [ordered] @{
+        clean = $clean
+        elapsed_ms = $watch.ElapsedMilliseconds
+        attempts = $attempts
+        last = $state
+        local_keys = @(Get-RegistryKeys $LocalNrpt | ForEach-Object { [ordered] @{ key = $_.key; comment = "$(@($_.entries | Where-Object { $_.name -eq 'Comment' } | ForEach-Object { $_.data }))" } })
+        gpo_keys = @(Get-RegistryKeys $GpoNrpt | ForEach-Object { $_.key })
+    }
+}
+
 function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $details = [ordered] @{}
@@ -257,15 +297,26 @@ function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
         $verdict = 'SKIPPED_DEADLINE'
     } else {
         try {
-            $out = @(& $Body $details)
-            $verdict = if ($out.Count -and $out[-1] -is [string]) { $out[-1] } else { 'HARNESS_ERROR' }
-            if ($out.Count -gt 1) { $details.harness_noise = @($out[0..($out.Count - 2)] | ForEach-Object { "$_" }) }
+            Remove-ProbeState
+            $details.clean_start = Wait-Clean
+            if ($details.clean_start.clean) {
+                $out = @(& $Body $details)
+                $verdict = if ($out.Count -and $out[-1] -is [string]) { $out[-1] } else { 'HARNESS_ERROR' }
+                if ($out.Count -gt 1) { $details.harness_noise = @($out[0..($out.Count - 2)] | ForEach-Object { "$_" }) }
+            } else {
+                $verdict = 'INCONCLUSIVE_DIRTY_START'
+            }
         } catch {
             $verdict = 'HARNESS_ERROR'
             $details.error = "$_"
             $details.at = $_.InvocationInfo.PositionMessage
         } finally {
-            try { Remove-ProbeState } catch { $details.cleanup_error = "$_" }
+            try {
+                Remove-ProbeState
+                $details.clean_end = Wait-Clean
+            } catch {
+                $details.cleanup_error = "$_"
+            }
         }
     }
     $record = [ordered] @{ name = $CaseName; verdict = $verdict; elapsed_ms = $watch.ElapsedMilliseconds; details = $details }
@@ -363,11 +414,7 @@ try {
         $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
         $d.policy_before = Get-NrptPolicy
-        $path = $GpoNrpt
-        $missing = [System.Collections.Generic.List[string]]::new()
-        while (-not (Test-Path -LiteralPath $path)) { $missing.Insert(0, $path); $path = Split-Path -Path $path -Parent }
-        $script:CreatedGpoPaths.AddRange($missing)
-        $d.created_gpo_paths = @($missing)
+        $d.created_gpo_paths = Add-TrackedKey $GpoNrpt
         $gpoRule = @(
             @{ name = 'Version'; kind = 'DWord'; data = 2 }
             @{ name = 'ConfigOptions'; kind = 'DWord'; data = 8 }
@@ -405,6 +452,11 @@ try {
         }
         $d.policy_with_gpo = Get-NrptPolicy
         if (Test-Path -LiteralPath "$GpoNrpt\$ProbeKey") { Remove-Item -LiteralPath "$GpoNrpt\$ProbeKey" -Recurse -Force }
+        $d.keys_after_gpo_removal = [ordered] @{
+            gpo = @(Get-RegistryKeys $GpoNrpt | ForEach-Object { $_.key })
+            local = @(Get-RegistryKeys $LocalNrpt | ForEach-Object { $_.key })
+            rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | ForEach-Object { [ordered] @{ name = "$($_.Name)"; namespace = "$($_.Namespace)"; comment = "$($_.Comment)" } })
+        }
         $d.restored_after_gpo_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         $verdict
     }

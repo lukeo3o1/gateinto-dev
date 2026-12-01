@@ -18,8 +18,12 @@ The message builders and the packet parser have unit tests that run on Linux:
 
 ## Cases
 
-Each case starts its own responder and rules and removes NRPT rules, registry keys and processes when it ends,
-whatever the outcome. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 14
+Each case starts its own responder and rules and removes NRPT rules, registry keys, policy values and processes when it
+ends, whatever the outcome. Before and after each case the harness removes every rule with the comment
+`Gateinto-application-routing` and every key it wrote, then polls for up to 30 s, clearing the cache each time, until
+no such rule is listed by `Get-DnsClientNrptRule` or `Get-DnsClientNrptPolicy` and `www.example.com` resolves to a
+real address. The waits are recorded as `clean_start` and `clean_end`, with the NRPT registry keys left afterwards; a
+case that does not start clean is `INCONCLUSIVE_DIRTY_START`. An exception turns only that case into `HARNESS_ERROR`; a case that no longer fits the 14
 minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cache before each attempt unless noted.
 
 | Case | Question | Verdicts |
