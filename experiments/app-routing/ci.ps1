@@ -30,6 +30,7 @@ $script:SetValues = [System.Collections.Generic.List[object]]::new()
 $script:NrptTemplate = $null
 $script:Handoff = $null
 $script:GpoTouched = $false
+$script:BrowserProfiles = [System.Collections.Generic.List[string]]::new()
 
 $null = New-Item -ItemType Directory -Path $Output -Force
 
@@ -157,8 +158,24 @@ function Wait-LogEvent([string] $Path, [string] $EventName, [int] $Seconds) {
     $null
 }
 
+function Remove-BrowserProfile([string] $UserData) {
+    $killed = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe'" | Where-Object { "$($_.CommandLine)".Contains($UserData) } | ForEach-Object {
+        try { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId } catch { }
+    })
+    if ($killed.Count) { Start-Sleep -Seconds 1 }
+    $removed = $true
+    if (Test-Path -LiteralPath $UserData) {
+        try { Remove-Item -LiteralPath $UserData -Recurse -Force } catch { $removed = "$_" }
+    }
+    [ordered] @{ killed = $killed.Count; removed = $removed }
+}
+
 function Remove-ProbeState {
     try { Remove-HandoffState } catch { Write-Warning "hand-off cleanup: $_" }
+    foreach ($profileDir in $script:BrowserProfiles) {
+        try { $null = Remove-BrowserProfile $profileDir } catch { Write-Warning "browser cleanup: $_" }
+    }
+    $script:BrowserProfiles.Clear()
     Stop-Responders
     foreach ($rule in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq $Comment })) {
         try { Remove-DnsClientNrptRule -Name $rule.Name -Force } catch { Write-Warning "remove NRPT rule $($rule.Name): $_" }
@@ -404,10 +421,12 @@ $Browsers = [ordered] @{
     chrome = [ordered] @{
         paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")
         policy = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+        policy_page = 'chrome://policy'
     }
     edge = [ordered] @{
         paths = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe")
         policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+        policy_page = 'edge://policy'
     }
 }
 $DohTemplate = 'https://dns.google/dns-query'
@@ -434,31 +453,48 @@ $BrowserBody = {
         )
     }
     $tag = "$BrowserName-$DohMode"
+    $common = @('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions')
+
+    $policyData = Join-Path $Output "browser-policy-profile-$tag"
+    $script:BrowserProfiles.Add($policyData)
+    $policyPage = Invoke-Bounded $exe ($common + @("--user-data-dir=$policyData", '--virtual-time-budget=5000', '--dump-dom', $browser.policy_page)) 20
+    $d.policy_page = [ordered] @{
+        url = $browser.policy_page
+        exit_code = $policyPage.exit_code
+        timed_out = $policyPage.timed_out
+        dom_length = "$($policyPage.stdout)".Length
+        mentions_doh_mode = "$($policyPage.stdout)".Contains('DnsOverHttpsMode')
+        mentions_doh_templates = "$($policyPage.stdout)".Contains('DnsOverHttpsTemplates')
+        cleanup = Remove-BrowserProfile $policyData
+    }
+
     $userData = Join-Path $Output "browser-profile-$tag"
     $netLog = Join-Path $Output "netlog-$tag.json"
-    Remove-Item -LiteralPath $userData, $netLog -Recurse -Force -ErrorAction SilentlyContinue
+    $script:BrowserProfiles.Add($userData)
+    Remove-Item -LiteralPath $netLog -Force -ErrorAction SilentlyContinue
     Clear-DnsClientCache
     $before = @(Get-ResponderQueries $dns).Count
-    $run = Invoke-Bounded $exe @(
-        '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-        "--user-data-dir=$userData", "--log-net-log=$netLog", '--timeout=15000', '--dump-dom', 'http://www.example.com/'
-    ) 45
+    $run = Invoke-Bounded $exe ($common + @("--user-data-dir=$userData", "--log-net-log=$netLog", '--timeout=15000', '--dump-dom', 'http://www.example.com/')) 45
     $d.browser_run = [ordered] @{
+        outcome = if ($run.timed_out) { 'killed after 45 s' } else { "exited $($run.exit_code)" }
         exit_code = $run.exit_code
         timed_out = $run.timed_out
         stdout_length = "$($run.stdout)".Length
         stderr_tail = "$($run.stderr)".Substring([math]::Max(0, "$($run.stderr)".Length - 2000))
+        cleanup = Remove-BrowserProfile $userData
     }
+    $d.summary_note = "browser $($d.browser_run.outcome); policy page names DnsOverHttpsMode: $($d.policy_page.mentions_doh_mode)"
     $d.responder_queries = @(Get-ResponderQueries $dns | Select-Object -Skip $before | ForEach-Object { "$($_.name) type $($_.type) rcode $($_.rcode)" })
     $d.netlog_bytes = if (Test-Path -LiteralPath $netLog) { (Get-Item -LiteralPath $netLog).Length } else { 0 }
-    $parse = Invoke-Bounded $Python @((Join-Path $PSScriptRoot 'netlog.py'), $netLog, '--host', $Name, '--fake', $Fake) 120
+    $arguments = @((Join-Path $PSScriptRoot 'netlog.py'), $netLog, '--host', $Name, '--fake', $Fake)
+    if ($DohMode -ne 'default') { $arguments += '--expect-doh' }
+    $parse = Invoke-Bounded $Python $arguments 120
     $lines = @(("$($parse.stdout)") -split "`r?`n" | Where-Object { $_.Trim() })
     if (-not $lines.Count) {
         $d.netlog_error = $parse.stderr
         return 'INCONCLUSIVE_NETLOG_PARSE'
     }
     $d.netlog = $lines[-1] | ConvertFrom-Json -AsHashtable
-    Remove-Item -LiteralPath $userData -Recurse -Force -ErrorAction SilentlyContinue
     $d.netlog.verdict
 }
 
@@ -762,10 +798,13 @@ if ($env:GITHUB_STEP_SUMMARY) {
         ''
         'A green job means the probe ran, not that the design premises hold: each verdict is a finding to read against the design. Only `HARNESS_ERROR`, `SKIPPED_DEADLINE` and `INCONCLUSIVE_DIRTY_START` turn the job red.'
         ''
-        '| Case | Verdict | Elapsed ms |'
-        '|---|---|---|'
+        '| Case | Verdict | Elapsed ms | Note |'
+        '|---|---|---|---|'
     )
-    $summary += $script:Cases | ForEach-Object { "| ``$($_.name)`` | ``$($_.verdict)`` | $($_.elapsed_ms) |" }
+    $summary += $script:Cases | ForEach-Object {
+        $note = if ($_.details.Contains('summary_note')) { $_.details.summary_note } else { '' }
+        "| ``$($_.name)`` | ``$($_.verdict)`` | $($_.elapsed_ms) | $note |"
+    }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary + '')
 }
 
