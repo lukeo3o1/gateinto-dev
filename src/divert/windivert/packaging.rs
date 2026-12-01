@@ -326,6 +326,64 @@ fn the_release_verifies_the_archive_before_extracting_and_builds_each_msi_with_w
     assert!(RELEASE[built..].contains(&format!("-WinDivert {directory}")));
 }
 
+fn files_under(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn no_script_or_workflow_uses_the_builtin_web_request_retry() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    files_under(&root.join(".github"), &mut files);
+    files_under(&root.join("packaging"), &mut files);
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        for option in ["-maximumretrycount", "-retryintervalsec"] {
+            assert!(!lower.contains(option), "{} uses {option}", file.display());
+        }
+    }
+}
+
+#[test]
+fn the_fetch_script_retries_the_download_with_a_fresh_request_each_time() {
+    let fetch = FETCH.replace("\r\n", "\n");
+    assert_eq!(fetch.matches("Invoke-WebRequest").count(), 1, "{fetch}");
+    let (_, attempts) = fetch
+        .split_once("for ($attempt = 1; ; $attempt++) {\n")
+        .unwrap();
+    let (tried, caught) = attempts.split_once("} catch {\n").unwrap();
+    assert!(
+        tried.contains("Invoke-WebRequest -Uri $pinned.Archive.Source -OutFile $zip\n"),
+        "{tried}"
+    );
+    assert!(tried.contains("break\n"), "{tried}");
+    let removed = caught
+        .find("Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue\n")
+        .unwrap();
+    let warned = caught.find("Write-Host \"::warning::").unwrap();
+    let rethrown = caught.find("if ($attempt -ge 4) { throw }\n").unwrap();
+    let slept = caught.find("Start-Sleep -Seconds 5\n").unwrap();
+    assert!(
+        removed < warned && warned < rethrown && rethrown < slept,
+        "{caught}"
+    );
+    assert!(
+        caught[warned..].lines().next().unwrap().contains("$_"),
+        "{caught}"
+    );
+    assert!(fetch.find("-Archive $zip").unwrap() > fetch.find("Invoke-WebRequest").unwrap());
+}
+
 #[test]
 fn ci_tests_both_msi_builds_with_the_pinned_windivert_files() {
     let ci = CI.replace("\r\n", "\n");

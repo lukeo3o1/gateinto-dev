@@ -15,7 +15,17 @@ $pinned = & $verify -Arch $Arch
 $work = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName()))).FullName
 try {
     $zip = Join-Path $work $pinned.Archive.Name
-    Invoke-WebRequest -Uri $pinned.Archive.Source -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri $pinned.Archive.Source -OutFile $zip
+            break
+        } catch {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            Write-Host "::warning::download attempt $attempt of 4 of $($pinned.Archive.Source) failed: $_"
+            if ($attempt -ge 4) { throw }
+            Start-Sleep -Seconds 5
+        }
+    }
     $null = & $verify -Arch $Arch -Archive $zip
     $Output = (New-Item -ItemType Directory -Path $Output).FullName
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
