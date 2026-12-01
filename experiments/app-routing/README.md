@@ -11,6 +11,7 @@ NRPT rules hide local ones, and whether WinDivert sees the SYN to a fake address
 - `divert_probe.py`: opens a WinDivert NETWORK layer handle in sniff mode with
   `outbound and !loopback and ip and tcp and ip.DstAddr == 198.18.0.7`, connects to `198.18.0.7:443` and reports
   whether the SYN was seen.
+- `netlog.py`: summarizes a Chromium net log for one host, tolerating a log cut short by a killed browser.
 - `ci.ps1`: runs the cases elevated on GitHub Windows runners; workflow `app-routing-probe.yml`.
 
 The message builders and the packet parser have unit tests that run on Linux:
@@ -32,6 +33,7 @@ minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cach
 | `nrpt-registry` | Does a rule written directly under `Dnscache\Parameters\DnsPolicyConfig` (values copied from `nrpt-loopback`) take effect, and after which step: none (10 s wait, cache not cleared), `Clear-DnsClientCache`, `sc control dnscache paramchange`? | `EFFECTIVE_WITHOUT_RELOAD`, `EFFECTIVE_AFTER_CACHE_CLEAR`, `EFFECTIVE_AFTER_PARAMCHANGE`, `NOT_EFFECTIVE` |
 | `explicit-server-bypass` | With the rule active, does `Resolve-DnsName -Server <interface DNS server> -DnsOnly` return the real address? | `BYPASSES_NRPT`, `FOLLOWS_NRPT`, `NO_ANSWER`, `NO_INTERFACE_SERVER`, `INCONCLUSIVE_RULE_NOT_EFFECTIVE` |
 | `gpo-nrpt-precedence` | Does a Group Policy NRPT rule for an unrelated namespace (`.gpo-probe.invalid`) make Dnscache ignore the local rule, after a cache clear or after `gpupdate /target:computer /force`? A real answer counts as ignored only while the responder is alive and the policy key is present; if `gpupdate` removes the key, it is written again before the retest. Also records responder query counts around each wait, `Get-DnsClientNrptPolicy` and whether the local rule works again once the policy rule is removed. | `LOCAL_IGNORED_ON_CACHE_CLEAR`, `LOCAL_IGNORED_AFTER_GPUPDATE`, `LOCAL_STILL_EFFECTIVE`, `INCONCLUSIVE_RULE_NOT_EFFECTIVE`, `INCONCLUSIVE_RESPONDER_DIED`, `INCONCLUSIVE_GPO_KEY_REMOVED` (still gone after writing it again) |
+| `browser-doh-<browser>-<mode>` | For Chrome and Edge (standard install paths), each in `default` (no policy), `automatic` and `secure` (`DnsOverHttpsMode` with `DnsOverHttpsTemplates` `https://dns.google/dns-query` under `HKLM\SOFTWARE\Policies\Google\Chrome` or `HKLM\SOFTWARE\Policies\Microsoft\Edge`, restored afterwards): with the rule proven effective, does a headless navigation to `http://www.example.com/` (fresh profile, `--log-net-log`) resolve the fake or the real address? `netlog.py` reads the host resolution results for the name, DoH requests (`dns.google`, `dns-query`, `secure` transactions), the DNS configuration events and any reason or secure-DNS fields; the details also list the queries the responder saw. | `FOLLOWS_NRPT`, `BYPASSES_NRPT` (any real address), `NOT_INSTALLED`, `INCONCLUSIVE_RULE_NOT_EFFECTIVE`, `INCONCLUSIVE_NO_NETLOG`, `INCONCLUSIVE_NO_RESOLUTION`, `INCONCLUSIVE_NETLOG_PARSE` |
 | `nrpt-dead-server` | With a rule that has just resolved through the responder, and the responder then stopped (no UDP listener on `127.53.0.1:53`), does resolution fail (fail closed) or fall back to the interface servers (fail open)? Runs last among the DNS cases. | `FAIL_CLOSED`, `FAIL_CLOSED_TIMEOUT` (no answer within 30 s), `FAIL_OPEN`, `UNEXPECTED_FAKE`, `INCONCLUSIVE_NO_BASELINE` (the name did not resolve without the rule), `INCONCLUSIVE_RULE_NOT_EFFECTIVE`, `INCONCLUSIVE_RESPONDER_STILL_LISTENING` |
 | `divert-fake-range` | Is the SYN to `198.18.0.7:443` seen at WinDivert's NETWORK layer with only the default route covering it? Records `Find-NetRoute`. | `SYN_SEEN`, `SYN_NOT_SEEN`, `OPEN_FAILED`, `NOT_RUN_NO_WINDIVERT` |
 
@@ -40,5 +42,5 @@ minute budget is `SKIPPED_DEADLINE`. Resolution through Dnscache clears the cach
 `ci.ps1` prints each case as one JSON line between `=== APP-ROUTING CASE <name> BEGIN ===` and
 `=== APP-ROUTING CASE <name> END ===`, then the aggregate between `=== APP-ROUTING AGGREGATE BEGIN ===` and
 `=== APP-ROUTING AGGREGATE END ===`, writes it to `$env:RUNNER_TEMP/app-routing-results/aggregate.json` (uploaded with
-the responder logs) and appends a table to the job summary. The job is red only for `HARNESS_ERROR` or
+the responder logs and the browser net logs) and appends a table to the job summary. The job is red only for `HARNESS_ERROR` or
 `SKIPPED_DEADLINE`; every other verdict is a finding.

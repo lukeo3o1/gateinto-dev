@@ -104,6 +104,15 @@ function Add-TrackedKey([string] $Path) {
     @($missing)
 }
 
+function Set-TrackedValue([string] $Path, [string] $ValueName, [string] $Data) {
+    $key = Get-Item -LiteralPath $Path
+    $previous = $key.GetValue($ValueName)
+    $kind = if ($null -ne $previous) { "$($key.GetValueKind($ValueName))" } else { 'String' }
+    $script:SetValues.Add([pscustomobject] @{ Path = $Path; Name = $ValueName; Previous = $previous; Kind = $kind })
+    $null = New-ItemProperty -LiteralPath $Path -Name $ValueName -PropertyType String -Value $Data -Force
+    [ordered] @{ name = $ValueName; previous = $previous; data = $Data }
+}
+
 function Add-ProbeRule {
     Add-DnsClientNrptRule -Namespace $Name -NameServers $ResponderAddress -Comment $Comment
 }
@@ -117,8 +126,14 @@ function Remove-ProbeState {
     foreach ($path in @("$LocalNrpt\$ProbeKey", "$GpoNrpt\$ProbeKey") + $ours) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
-    foreach ($value in $script:SetValues) {
-        if (Test-Path -LiteralPath $value.Path) { Remove-ItemProperty -LiteralPath $value.Path -Name $value.Name -ErrorAction SilentlyContinue }
+    for ($i = $script:SetValues.Count - 1; $i -ge 0; $i--) {
+        $value = $script:SetValues[$i]
+        if (-not (Test-Path -LiteralPath $value.Path)) { continue }
+        if ($null -ne $value.Previous) {
+            $null = New-ItemProperty -LiteralPath $value.Path -Name $value.Name -PropertyType $value.Kind -Value $value.Previous -Force
+        } else {
+            Remove-ItemProperty -LiteralPath $value.Path -Name $value.Name -ErrorAction SilentlyContinue
+        }
     }
     $script:SetValues.Clear()
     for ($i = $script:CreatedKeys.Count - 1; $i -ge 0; $i--) {
@@ -328,6 +343,68 @@ function Invoke-Case([string] $CaseName, [int] $Seconds, [scriptblock] $Body) {
 
 $script:Cases = [System.Collections.Generic.List[object]]::new()
 $os = Get-CimInstance Win32_OperatingSystem
+$Browsers = [ordered] @{
+    chrome = [ordered] @{
+        paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")
+        policy = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+    }
+    edge = [ordered] @{
+        paths = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe")
+        policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+    }
+}
+$DohTemplate = 'https://dns.google/dns-query'
+
+$BrowserBody = {
+    param($d)
+    $browser = $Browsers[$BrowserName]
+    $exe = @($browser.paths | Where-Object { Test-Path -LiteralPath $_ }) | Select-Object -First 1
+    if (-not $exe) { return 'NOT_INSTALLED' }
+    $d.executable = $exe
+    $d.version = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+    $d.policy_before = if (Test-Path -LiteralPath $browser.policy) {
+        Select-Present (Get-ItemProperty -LiteralPath $browser.policy) 'DnsOverHttpsMode', 'DnsOverHttpsTemplates', 'BuiltInDnsClientEnabled'
+    } else { $null }
+    $dns = Start-Responder
+    Add-ProbeRule
+    $d.control = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
+    if (-not $d.control.matched) { return 'INCONCLUSIVE_RULE_NOT_EFFECTIVE' }
+    if ($DohMode -ne 'default') {
+        $d.created_policy_keys = Add-TrackedKey $browser.policy
+        $d.policy = @(
+            Set-TrackedValue $browser.policy 'DnsOverHttpsMode' $DohMode
+            Set-TrackedValue $browser.policy 'DnsOverHttpsTemplates' $DohTemplate
+        )
+    }
+    $tag = "$BrowserName-$DohMode"
+    $userData = Join-Path $Output "browser-profile-$tag"
+    $netLog = Join-Path $Output "netlog-$tag.json"
+    Remove-Item -LiteralPath $userData, $netLog -Recurse -Force -ErrorAction SilentlyContinue
+    Clear-DnsClientCache
+    $before = @(Get-ResponderQueries $dns).Count
+    $run = Invoke-Bounded $exe @(
+        '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+        "--user-data-dir=$userData", "--log-net-log=$netLog", '--timeout=15000', '--dump-dom', 'http://www.example.com/'
+    ) 45
+    $d.browser_run = [ordered] @{
+        exit_code = $run.exit_code
+        timed_out = $run.timed_out
+        stdout_length = "$($run.stdout)".Length
+        stderr_tail = "$($run.stderr)".Substring([math]::Max(0, "$($run.stderr)".Length - 2000))
+    }
+    $d.responder_queries = @(Get-ResponderQueries $dns | Select-Object -Skip $before | ForEach-Object { "$($_.name) type $($_.type) rcode $($_.rcode)" })
+    $d.netlog_bytes = if (Test-Path -LiteralPath $netLog) { (Get-Item -LiteralPath $netLog).Length } else { 0 }
+    $parse = Invoke-Bounded $Python @((Join-Path $PSScriptRoot 'netlog.py'), $netLog, '--host', $Name, '--fake', $Fake) 120
+    $lines = @(("$($parse.stdout)") -split "`r?`n" | Where-Object { $_.Trim() })
+    if (-not $lines.Count) {
+        $d.netlog_error = $parse.stderr
+        return 'INCONCLUSIVE_NETLOG_PARSE'
+    }
+    $d.netlog = $lines[-1] | ConvertFrom-Json -AsHashtable
+    Remove-Item -LiteralPath $userData -Recurse -Force -ErrorAction SilentlyContinue
+    $d.netlog.verdict
+}
+
 $environment = [ordered] @{
     os = $os.Caption
     build = $os.BuildNumber
@@ -459,6 +536,12 @@ try {
         }
         $d.restored_after_gpo_removal = Wait-Resolution -Resolver { Resolve-Bounded } -Want 'fake' -Seconds 15
         $verdict
+    }
+
+    foreach ($BrowserName in $Browsers.Keys) {
+        foreach ($DohMode in 'default', 'automatic', 'secure') {
+            Invoke-Case "browser-doh-$BrowserName-$DohMode" 75 $BrowserBody
+        }
     }
 
     Invoke-Case 'nrpt-dead-server' 150 {

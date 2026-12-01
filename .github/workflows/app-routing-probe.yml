@@ -56,5 +56,6 @@ jobs:
             ${{ runner.temp }}/app-routing-results/aggregate.json
             ${{ runner.temp }}/app-routing-results/responder-*.log
             ${{ runner.temp }}/app-routing-results/responder-*.log.err
+            ${{ runner.temp }}/app-routing-results/netlog-*.json
           if-no-files-found: warn
           retention-days: 14
