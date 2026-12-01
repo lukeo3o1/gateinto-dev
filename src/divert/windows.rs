@@ -16,8 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, FALSE, FreeLibrary,
-    GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, SetLastError, TRUE, WAIT_OBJECT_0,
+    ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+    FALSE, FreeLibrary, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, SetLastError, TRUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
@@ -425,11 +426,11 @@ fn finish(
         // SAFETY: the operation's event and OVERLAPPED remain live through cancellation and completion.
         if unsafe { WaitForSingleObject(overlapped.hEvent, timeout_ms) } != WAIT_OBJECT_0 {
             let mut transferred = 0;
-            unsafe {
+            let completed = unsafe {
                 CancelIoEx(handle, overlapped);
-                GetOverlappedResult(handle, overlapped, &mut transferred, TRUE);
-            }
-            return Err(io::ErrorKind::TimedOut.into());
+                GetOverlappedResult(handle, overlapped, &mut transferred, TRUE)
+            };
+            return after_cancel(completed, transferred, last_error());
         }
     }
     let mut transferred = 0;
@@ -438,6 +439,16 @@ fn finish(
         return Err(io::Error::last_os_error());
     }
     Ok(transferred)
+}
+
+fn after_cancel(completed: BOOL, transferred: u32, error: u32) -> io::Result<u32> {
+    if completed != 0 {
+        Ok(transferred)
+    } else if error == ERROR_OPERATION_ABORTED {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Err(io::Error::from_raw_os_error(error as i32))
+    }
 }
 
 struct Watch {
@@ -556,7 +567,9 @@ mod tests {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tokio::sync::oneshot;
     use tokio::time::timeout;
-    use windows_sys::Win32::Foundation::{ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+    };
 
     use super::*;
 
@@ -582,6 +595,23 @@ mod tests {
         fs::write(dir.join("a.dll"), b"library").unwrap();
         fs::write(dir.join("b.sys"), b"driver").unwrap();
         [pinned("a.dll", b"library"), pinned("b.sys", b"driver")]
+    }
+
+    #[test]
+    fn an_operation_that_completed_before_the_cancel_returns_what_it_transferred() {
+        assert_eq!(after_cancel(TRUE, 7, ERROR_OPERATION_ABORTED).unwrap(), 7);
+    }
+
+    #[test]
+    fn an_operation_aborted_by_the_cancel_times_out() {
+        let error = after_cancel(FALSE, 0, ERROR_OPERATION_ABORTED).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn another_failure_after_the_cancel_is_returned_as_the_os_error() {
+        let error = after_cancel(FALSE, 0, ERROR_BROKEN_PIPE).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_BROKEN_PIPE as i32));
     }
 
     #[test]
