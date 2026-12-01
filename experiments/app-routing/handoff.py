@@ -101,38 +101,51 @@ def sender(directory):
     return 0
 
 
-async def exchange(loop, sock):
-    data = b""
-    while len(data) < 4:
-        chunk = await loop.sock_recv(sock, 4 - len(data))
+class Exchange:
+    def __init__(self):
+        self.received = bytearray()
+        self.stage = "recv"
+
+
+def check_ping(state):
+    state.stage = "verify"
+    if bytes(state.received) != b"ping":
+        raise ValueError(f"unexpected {bytes(state.received)!r}")
+    state.stage = "send"
+
+
+async def exchange(loop, sock, state):
+    state.stage = "recv"
+    while len(state.received) < 4:
+        chunk = await loop.sock_recv(sock, 4 - len(state.received))
         if not chunk:
             raise ConnectionError("closed before ping")
-        data += chunk
-    if data != b"ping":
-        raise ValueError(f"unexpected {data!r}")
+        state.received += chunk
+    check_ping(state)
     await loop.sock_sendall(sock, b"pong")
+    state.stage = "done"
 
 
-def exchange_iocp(sock, seconds):
+def exchange_iocp(sock, seconds, state):
     sock.setblocking(False)
     loop = asyncio.ProactorEventLoop()
     try:
-        loop.run_until_complete(asyncio.wait_for(exchange(loop, sock), seconds))
+        loop.run_until_complete(asyncio.wait_for(exchange(loop, sock, state), seconds))
     finally:
         loop.close()
 
 
-def exchange_blocking(sock, seconds):
+def exchange_blocking(sock, seconds, state):
     sock.settimeout(seconds)
-    data = b""
-    while len(data) < 4:
-        chunk = sock.recv(4 - len(data))
+    state.stage = "recv"
+    while len(state.received) < 4:
+        chunk = sock.recv(4 - len(state.received))
         if not chunk:
             raise ConnectionError("closed before ping")
-        data += chunk
-    if data != b"ping":
-        raise ValueError(f"unexpected {data!r}")
+        state.received += chunk
+    check_ping(state)
     sock.sendall(b"pong")
+    state.stage = "done"
 
 
 def receiver(directory):
@@ -152,16 +165,17 @@ def receiver(directory):
         return 1
     log("imported", family=int(sock.family), type=int(sock.type), peer=list(sock.getpeername()))
     mode = None
+    state = Exchange()
     try:
-        exchange_iocp(sock, 20)
+        exchange_iocp(sock, 20, state)
         mode = "iocp"
     except Exception as error:
-        log("iocp_failed", error=repr(error))
+        log("iocp_failed", error=repr(error), stage=state.stage, received=len(state.received))
         try:
-            exchange_blocking(sock, 20)
+            exchange_blocking(sock, 20, state)
             mode = "blocking"
         except Exception as error:
-            log("blocking_failed", error=repr(error))
+            log("blocking_failed", error=repr(error), stage=state.stage, received=len(state.received))
     log("result", mode=mode)
     write_atomic(os.path.join(directory, "receiver.done"), b"1")
     sock.close()
