@@ -8,6 +8,7 @@ ADDRESS_KEYS = {"results", "address_list", "ip_endpoints", "addresses"}
 HOST_KEYS = {"host", "hostname"}
 DOH_MARKERS = ("dns.google", "dns-query")
 NOTE_MARKERS = ("reason", "unhandled", "secure_dns", "doh")
+MODE_OFF = {"0", "off", "false", "none"}
 
 
 def host_of(value):
@@ -17,19 +18,24 @@ def host_of(value):
     return (urlsplit(text).hostname or "").rstrip(".")
 
 
-def address_of(value):
+def endpoint_of(value):
     text = value.strip()
-    candidates = [text]
+    candidates = [(text, None)]
     if text.startswith("[") and "]" in text:
-        candidates.append(text[1:text.index("]")])
+        port = text[text.index("]") + 2:]
+        candidates.append((text[1:text.index("]")], port))
     elif text.count(":") == 1:
-        candidates.append(text.rsplit(":", 1)[0])
-    for candidate in candidates:
+        candidates.append(tuple(text.rsplit(":", 1)))
+    for candidate, port in candidates:
         try:
-            return str(ipaddress.ip_address(candidate))
+            return str(ipaddress.ip_address(candidate)), int(port) if port and port.isdigit() else None
         except ValueError:
             continue
-    return None
+    return None, None
+
+
+def address_of(value):
+    return endpoint_of(value)[0]
 
 
 def strings(value):
@@ -84,6 +90,7 @@ def summarize(text, host):
     for entry in events:
         by_source.setdefault(entry["source"].get("id"), []).append(entry)
     addresses = set()
+    resolution_errors = []
     for source_events in by_source.values():
         params = [entry.get("params") or {} for entry in source_events]
         if not any(
@@ -95,21 +102,38 @@ def summarize(text, host):
             for key, value in items(p):
                 if key in ADDRESS_KEYS:
                     addresses.update(filter(None, map(address_of, strings(value))))
+                if key == "net_error" and value not in resolution_errors:
+                    resolution_errors.append(value)
     connect_addresses = set()
+    http_connect_addresses = set()
     doh_events = set()
+    doh_configured = False
+    secure_dns_modes = []
+    secure_dns_policies = []
     dns_config = []
     notes = []
     for entry in events:
         name = entry["type_name"]
         params = entry.get("params") or {}
         if name.startswith("TCP_CONNECT") and isinstance(params.get("address"), str):
-            connect_addresses.add(address_of(params["address"]))
-        if any(marker in text_value for text_value in strings(params) for marker in DOH_MARKERS) or any(
-            key == "secure" and value is True for key, value in items(params)
-        ):
-            doh_events.add(name)
+            address, port = endpoint_of(params["address"])
+            if address:
+                connect_addresses.add(address)
+                if port == 80:
+                    http_connect_addresses.add(address)
+        mentions_doh = any(marker in text_value for text_value in strings(params) for marker in DOH_MARKERS)
         if "DNS_CONFIG" in name:
             dns_config.append(params)
+            doh_configured = doh_configured or mentions_doh
+        elif mentions_doh or any(key == "secure" and value is True for key, value in items(params)):
+            doh_events.add(name)
+        for key, value in items(params):
+            if isinstance(value, (dict, list)):
+                continue
+            if "secure_dns_mode" in key.lower() and value not in secure_dns_modes:
+                secure_dns_modes.append(value)
+            if key.lower() == "secure_dns_policy" and value not in secure_dns_policies:
+                secure_dns_policies.append(value)
         for key, value in items(params):
             if any(marker in key.lower() for marker in NOTE_MARKERS) and not isinstance(value, (dict, list)):
                 note = {"type": name, "key": key, "value": value}
@@ -118,21 +142,32 @@ def summarize(text, host):
     return {
         "event_count": len(events),
         "addresses": sorted(addresses),
-        "connect_addresses": sorted(filter(None, connect_addresses)),
+        "resolution_errors": resolution_errors,
+        "connect_addresses": sorted(connect_addresses),
+        "http_connect_addresses": sorted(http_connect_addresses),
         "doh_used": bool(doh_events),
         "doh_events": sorted(doh_events),
+        "doh_configured": doh_configured,
+        "secure_dns_modes": secure_dns_modes,
+        "secure_mode_active": any(str(mode).lower() not in MODE_OFF for mode in secure_dns_modes),
+        "secure_dns_policies": secure_dns_policies,
         "dns_config": dns_config[-3:],
         "notes": notes,
     }
 
 
-def verdict(summary, fake):
+def verdict(summary, fake, expect_doh=False):
     if not summary["event_count"]:
         return "INCONCLUSIVE_NO_NETLOG"
-    if any(address != fake for address in summary["addresses"]):
+    if expect_doh and not (summary["doh_used"] or summary["doh_configured"] or summary["secure_mode_active"]):
+        return "INCONCLUSIVE_POLICY_NOT_APPLIED"
+    addresses = summary["addresses"] or summary["http_connect_addresses"]
+    if any(address != fake for address in addresses):
         return "BYPASSES_NRPT"
-    if fake in summary["addresses"]:
+    if fake in addresses:
         return "FOLLOWS_NRPT"
+    if summary["resolution_errors"]:
+        return "RESOLUTION_FAILED"
     return "INCONCLUSIVE_NO_RESOLUTION"
 
 
@@ -141,6 +176,7 @@ def main():
     parser.add_argument("path")
     parser.add_argument("--host", default="www.example.com")
     parser.add_argument("--fake", default="198.18.0.7")
+    parser.add_argument("--expect-doh", action="store_true")
     args = parser.parse_args()
     try:
         with open(args.path, encoding="utf-8", errors="replace") as handle:
@@ -149,7 +185,7 @@ def main():
         text = ""
         print(json.dumps({"read_error": str(error)}), file=sys.stderr)
     summary = summarize(text, args.host)
-    summary["verdict"] = verdict(summary, args.fake)
+    summary["verdict"] = verdict(summary, args.fake, args.expect_doh)
     print(json.dumps(summary))
 
 

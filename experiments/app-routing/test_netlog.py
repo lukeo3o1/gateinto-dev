@@ -10,6 +10,7 @@ CONSTANTS = {
         "URL_REQUEST_START_JOB": 4,
         "DNS_CONFIG_CHANGED": 5,
         "HOST_RESOLVER_DNS_TASK": 6,
+        "TCP_CONNECT_ATTEMPT": 7,
     },
     "logEventPhase": {"PHASE_BEGIN": 1, "PHASE_END": 2, "PHASE_NONE": 0},
 }
@@ -76,6 +77,62 @@ class SummarizeTest(unittest.TestCase):
         summary = netlog.summarize("", "www.example.com")
         self.assertEqual(summary["event_count"], 0)
         self.assertEqual(netlog.verdict(summary, "198.18.0.7"), "INCONCLUSIVE_NO_NETLOG")
+
+
+class PolicyTest(unittest.TestCase):
+    def test_doh_in_config_is_configured_not_used(self):
+        events = FOLLOWS + [event(30, 5, {"new_config": {"doh_config": {"servers": [{"template": "https://dns.google/dns-query{?dns}"}]}}})]
+        summary = netlog.summarize(log(events), "www.example.com")
+        self.assertTrue(summary["doh_configured"])
+        self.assertFalse(summary["doh_used"])
+        self.assertEqual(netlog.verdict(summary, "198.18.0.7", expect_doh=True), "FOLLOWS_NRPT")
+
+    def test_secure_mode_in_config_counts_as_applied(self):
+        events = FOLLOWS + [event(31, 5, {"new_config": {"secure_dns_mode": 2}})]
+        summary = netlog.summarize(log(events), "www.example.com")
+        self.assertEqual(summary["secure_dns_modes"], [2])
+        self.assertTrue(summary["secure_mode_active"])
+        self.assertEqual(netlog.verdict(summary, "198.18.0.7", expect_doh=True), "FOLLOWS_NRPT")
+
+    def test_off_mode_is_not_applied(self):
+        events = FOLLOWS + [event(31, 5, {"new_config": {"secure_dns_mode": "Off"}})]
+        summary = netlog.summarize(log(events), "www.example.com")
+        self.assertFalse(summary["secure_mode_active"])
+        self.assertEqual(
+            netlog.verdict(summary, "198.18.0.7", expect_doh=True), "INCONCLUSIVE_POLICY_NOT_APPLIED"
+        )
+
+    def test_request_secure_dns_policy_is_recorded(self):
+        summary = netlog.summarize(log(FOLLOWS), "www.example.com")
+        self.assertEqual(summary["secure_dns_policies"], [0])
+        self.assertEqual(netlog.verdict(summary, "198.18.0.7"), "FOLLOWS_NRPT")
+        self.assertEqual(
+            netlog.verdict(summary, "198.18.0.7", expect_doh=True), "INCONCLUSIVE_POLICY_NOT_APPLIED"
+        )
+
+
+class FallbackTest(unittest.TestCase):
+    def test_net_error_for_the_host_is_resolution_failed(self):
+        events = [
+            event(40, 1, {"host": "www.example.com:80"}, 1),
+            event(40, 1, {"net_error": -105}, 2),
+            event(41, 1, {"host": "other.example:80"}, 1),
+            event(41, 1, {"net_error": -3}, 2),
+        ]
+        summary = netlog.summarize(log(events), "www.example.com")
+        self.assertEqual(summary["resolution_errors"], [-105])
+        self.assertEqual(netlog.verdict(summary, "198.18.0.7"), "RESOLUTION_FAILED")
+
+    def test_http_connect_address_decides_without_resolution(self):
+        for address, expected in (("198.18.0.7", "FOLLOWS_NRPT"), ("93.184.215.14", "BYPASSES_NRPT")):
+            with self.subTest(address=address):
+                events = [
+                    event(50, 7, {"address": f"{address}:80"}, 1),
+                    event(51, 3, {"address": "8.8.8.8:443"}, 1),
+                ]
+                summary = netlog.summarize(log(events), "www.example.com")
+                self.assertEqual(summary["http_connect_addresses"], [address])
+                self.assertEqual(netlog.verdict(summary, "198.18.0.7"), expected)
 
 
 class HostTest(unittest.TestCase):
