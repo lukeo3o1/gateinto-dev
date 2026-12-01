@@ -1,0 +1,52 @@
+name: App routing probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - claude/project-thread-jguljt
+    paths:
+      - experiments/app-routing/**
+      - .github/workflows/app-routing-probe.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-routing-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s experiments/app-routing -p 'test_*.py' -v
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch and verify WinDivert
+        run: .github/scripts/fetch-windivert.ps1 -Arch x64 -Output (Join-Path $env:RUNNER_TEMP 'windivert')
+      - name: Probe NRPT, the DNS responder and WinDivert
+        timeout-minutes: 15
+        run: experiments/app-routing/ci.ps1
+      - name: Upload aggregate evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-routing-probe-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/app-routing-results/aggregate.json
+            ${{ runner.temp }}/app-routing-results/responder-*.log
+          if-no-files-found: warn
+          retention-days: 14
