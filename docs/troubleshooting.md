@@ -329,6 +329,36 @@ See [install.md](install.md).
 - `uri-handler: another program: ...`: another application owns `gateinto://`
   for this user; Gateinto leaves it alone. `not registered`: install the MSI
   or run `gateinto uri register`.
+- `transparent-engine: unknown: the agent is too old; restart it` in
+  `status`, or `the agent is too old for transparent sessions; restart it`
+  from `gateinto open --transparent`, `gateinto session terminal --agent
+  --transparent` or a transparent start in the GUI: the running agent was
+  started by an older Gateinto. Stop it with `gateinto stop` (or Stop in
+  the GUI), which closes its sessions, and start it again.
+- `the agent did not answer within 300 seconds` from a transparent request,
+  or `the agent did not answer in time` in the GUI after `Starting the
+  transparent engine may ask for administrator approval`: the administrator
+  approval prompt was not answered in time. Once the prompt is answered, an
+  engine that fails to start or does not start in time is answered with its
+  own error. The agent may still start the session; check `gateinto session
+  list` or the GUI's Sessions page before asking again.
+- The GUI's Gateways page has no Proxy | Transparent choice: the agent is
+  not running, is too old to answer, or reports transparent sessions as
+  unavailable. When the agent reports them as unavailable, Settings'
+  **Transparent sessions** row gives its reason. When no agent is running,
+  or the running one is too old to answer, that row is absent; start the
+  agent, or restart an older one, and `transparent-sessions` in `gateinto
+  status` says whether this machine can run them. The Sessions page's Start
+  browser, the tray flyout and `gateinto://` links always start proxy
+  sessions.
+- `refused a transparent connection from the agent itself: ...` in the
+  agent's log: the agent's own traffic carries the transparent DSCP, so
+  its upstream connections come back to it and fail. A likely cause is a
+  job around the agent that tags its traffic, for example when a program
+  running in a transparent session started it; a QoS policy that marks
+  the agent's traffic with the same DSCP is another possible cause. Stop
+  the agent and start it outside that job, or set another
+  `[transparent] dscp`, which also helps against such a policy.
 - `refusing to delete the device key without confirmation: no terminal ...`:
   `reset` was run from a script. Pass `--confirm-spki` with the first 16 or
   more hex digits of `spki-sha256` from `gateinto status`.

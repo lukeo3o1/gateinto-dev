@@ -122,6 +122,7 @@ prompt, for the user who runs it:
 msiexec /i gateinto.msi                   # interactive
 msiexec /i gateinto.msi /qn               # silent
 msiexec /i gateinto.msi /qn AUTOSTART=1   # silent, also start the agent at logon
+msiexec /i gateinto.msi /qn TRANSPARENT=1 # silent, also install the WinDivert files
 ```
 
 It installs:
@@ -144,12 +145,19 @@ It installs:
   background process and waits until it accepts requests; if an agent already runs it does
   nothing. The agent runs without a console; a console window may flash briefly at logon. It
   is off by default;
+- optionally, when `TRANSPARENT=1` is set, the files of WinDivert 2.2.2 that transparent
+  sessions need, next to `gateinto.exe`: `WinDivert.dll`, `WinDivert64.sys`, in the x86 MSI also
+  `WinDivert32.sys`, and WinDivert's license as `WinDivert-LICENSE.txt`. It is off by default;
+  see [Transparent sessions](#transparent-sessions);
 - the config file `%APPDATA%\Gateinto\gateinto.toml`, only when no file of that name exists
   yet. It is a template ([packaging/wix/gateinto.toml](../packaging/wix/gateinto.toml)) based on
   [config.example.toml](../config.example.toml) in which every setting is commented out, so
   it changes nothing until a line is uncommented: Gateinto behaves as with no config file.
-  The installer is designed never to overwrite an existing file and to keep it on uninstall
-  (see [Config file location](#config-file-location)); this is not yet verified on Windows;
+  The installer is designed never to overwrite an existing file and to keep it on uninstall. CI
+  checked that an edited file is kept across repairs, a same-version major upgrade, two silent
+  uninstalls and a reinstall; a file that exists before the first install, an uninstall of an
+  unedited file, upgrades between two versions and interactive installs are not yet verified on
+  Windows (see [Config file location](#config-file-location));
 - the uninstall entry under Settings → Apps → Installed apps, written by Windows Installer.
 
 The package creates no other shortcuts. Installing starts neither the GUI nor the agent, and does
@@ -159,6 +167,44 @@ and none of its custom actions creates a key: the installer never creates a key 
 `SYSTEM` or as an elevated installer account; `gateinto setup` does that later. Windows
 Installer runs a per-user package as the installing user, so the config template lands in that
 user's own `%APPDATA%`.
+
+### Transparent sessions
+
+[Transparent sessions](../README.md#transparent-sessions-from-the-command-line) need the files of
+the pinned WinDivert 2.2.2 release next to `gateinto.exe`. The release MSIs install them with the
+optional feature **Transparent sessions (WinDivert driver)**, which is off by default:
+
+```powershell
+msiexec /i gateinto.msi /qn TRANSPARENT=1
+```
+
+The feature installs `WinDivert.dll` and `WinDivert64.sys`, in the x86 MSI also
+`WinDivert32.sys` (an x86 `gateinto.exe` on 64-bit Windows loads the 64-bit driver), and the
+license of the release as `WinDivert-LICENSE.txt`, all in `%LOCALAPPDATA%\Programs\Gateinto`. The
+release workflow downloads them from WinDivert's GitHub release and checks their SHA-256 digests;
+for the DLL and the drivers these are the same digests the helper checks before it loads them.
+Installing them needs no administrator rights and loads no driver: WinDivert installs and starts
+its driver the first time a transparent session starts the elevated helper, after an
+administrator approval. Then `gateinto status` prints `transparent-sessions: available` on a
+supported Windows. An MSI built locally without `build.ps1 -WinDivert` has no such feature (see
+[packaging/wix](../packaging/wix/README.md#transparent-sessions-windivert)).
+
+To add or remove the feature later, run the MSI file of the installed build again (Installed
+apps offers no Modify):
+
+```powershell
+msiexec /i gateinto.msi /qn ADDLOCAL=Transparent   # add the WinDivert files
+msiexec /i gateinto.msi /qn REMOVE=Transparent     # remove them
+```
+
+With the MSI of another build, which is an upgrade, upgrade first and then run that MSI again
+with `ADDLOCAL` or `REMOVE`, or uninstall and install again with or without `TRANSPARENT=1`;
+the device key and the config file are kept. An upgrade keeps the feature installed or not as it
+was, and ignores `TRANSPARENT=1`, except when the installed build has no such feature.
+
+`REMOVE=Transparent` runs `StopAgent` before Windows Installer validates files for removal.
+The agent closes all its sessions and waits for its elevated helper to exit. If `StopAgent`
+fails, Windows Installer stops before removing the files.
 
 ### Why per-user
 
@@ -262,16 +308,24 @@ absolute path. The installed handler and the autostart entry pass no `--config`,
 does the handler that `install.sh` registers on Linux, so this is where an installed Gateinto
 finds its gateways. On Linux nothing creates the file: `install.sh` writes no configuration, so
 create it yourself, for example from [config.example.toml](../config.example.toml), and restart
-the agent. On Windows, the installer creates this file from a
-template with every setting commented out, only if it does not exist yet, and records this in
-the value `ConfigTemplate` under `HKCU\Software\Gateinto\Installer`. The design intent, not yet verified on Windows,
-is that Windows Installer never overwrites or removes the file afterwards: a repair or an
-upgrade skips the template while that value exists, and an uninstall keeps both the file and the
-value. A deleted file therefore does not come back as the template, not even after an uninstall
-and a new install, unless the `ConfigTemplate` value is deleted too. Uncomment a setting, then restart the agent: it reads the file
-only when it starts. On Windows, `gateinto reset --purge-device-identity --purge-config`
-deletes the file (see [Purge](#purge-gateinto-reset---purge-device-identity)); on Linux `reset`
-deletes nothing (see [`reset` on Linux](#reset-on-linux)).
+the agent. On Windows, the installer creates this file from a template with every setting
+commented out, only if it does not exist yet, and records this in the value `ConfigTemplate`
+under `HKCU\Software\Gateinto\Installer`. The design intent is that Windows Installer never
+overwrites or removes the file afterwards: a repair or an upgrade skips the template while that
+value exists, and an uninstall keeps both the file and the value. A deleted file therefore does
+not come back as the template, not even after an uninstall and a new install, unless the
+`ConfigTemplate` value is deleted too. CI checked part of this on 48379fb (CI run 46252111394)
+with silent per-user installs of the x64 MSI and of the x86 MSI under WOW64: the first install
+created the file with the template's content, and an edited file was kept by `msiexec /fa`,
+`msiexec /f`, a same-version major upgrade to a second build and back, two uninstalls, a
+reinstall and another `msiexec /fa` (see [Verification](#verification)). Not yet verified on
+Windows: that the `ConfigTemplate` value is written and kept, that a file existing before the
+first install is left alone, that a deleted file is not recreated, that an uninstall keeps a
+file nobody edited, and upgrades between two versions or interactive installs. Uncomment a
+setting, then restart the agent: it reads the file only when it starts. On Windows,
+`gateinto reset --purge-device-identity --purge-config` deletes the file (see
+[Purge](#purge-gateinto-reset---purge-device-identity)); on Linux `reset` deletes nothing (see
+[`reset` on Linux](#reset-on-linux)).
 
 Gateways that the user approved from a `gateinto://` link are kept separately in the `gateways`
 folder next to the default config file, one file per gateway
@@ -285,9 +339,9 @@ removes one added from a link. See
 
 ## Where settings are stored
 
-- The config file (above) holds the gateways and the `[limits]`, `[browser]` and
-  `[device_key]` settings. The agent reads it when it starts. The GUI only reads it and opens
-  it in the system's editor on request; it never writes it.
+- The config file (above) holds the gateways and the `[limits]`, `[browser]`, `[transparent]`
+  and `[device_key]` settings. The agent reads it when it starts. The GUI only reads it and
+  opens it in the system's editor on request; it never writes it.
 - The GUI's own preferences are stored per user as the values `Theme` and `Language` in
   `HKCU\Software\Gateinto\App`. They apply when chosen in Settings and do not involve the agent.
 - **Start the app at sign-in** is the GUI's value `Gateinto App` in
@@ -331,14 +385,32 @@ gateway: office: proxy.example.com:443, route mixed (config)
 linked-gateways: C:\Users\me\AppData\Roaming\Gateinto\gateways
 gateway: corp: proxy.corp.example:443, route mixed (linked)
 agent: running
-session: 2 browser office 127.0.0.1:50123
+ID  KIND     GATEWAY  LISTEN           ROUTE  AUTH     TUNNELS  UPTIME  PROGRAM
+2   browser  office   127.0.0.1:50123  mixed  os_user  3        12m40s  edge
+transparent-sessions: unavailable: WinDivert.dll is missing next to gateinto.exe
+transparent-engine: stopped
 uri-handler: gateinto: "C:\Users\me\AppData\Local\Programs\Gateinto\gateinto.exe" open -- "%1"
 ```
 
 `device-key` is `present`, `absent`, `unavailable` (not Windows; on Linux `unavailable: no device key backend on Linux; connections are unauthenticated`) or `error: …`. Gateways show
 only name, host, port, default route (`mixed`, the default, or `gateway`) and source (`config` or `linked`); CA files, certificate files, portal
 URLs and credentials are not printed. `gateinto gateway list` adds each portal's origin, never
-its path or query. Sessions come from the running agent, the same lines as `gateinto session list`.
+its path or query. Sessions come from the running agent, the same table as `gateinto session list`.
+`transparent-sessions` says whether this computer can run transparent sessions, which
+`gateinto open --transparent`, `gateinto session terminal --agent --transparent` and the GUI's
+Transparent choice ask for (see
+[the README](../README.md#transparent-sessions-from-the-command-line)): `available`, or
+`unavailable: <reason>` (not Windows, Windows older than Windows 10 1607
+or Windows Server 2016, Windows on ARM64, or a WinDivert file missing next to `gateinto.exe` or
+different from the pinned one; the MSI installs these files only with its
+[transparent sessions feature](#transparent-sessions)). It is printed whether
+or not the agent runs. While the agent runs, `transparent-engine` is `running`, `starting`,
+`stopped` or `stopped: <error>`, the error that stopped the transparent engine or made its last
+start fail;
+`unknown: the agent is too old; restart it` comes from an agent older than this line. A transparent
+session's `PROGRAM` cell ends with `(transparent)`. The GUI shows the same availability and engine
+state in the **Transparent sessions** row of Settings, and marks a transparent session with
+**Transparent** on its Sessions page.
 `uri-handler` is `not registered`, `gateinto: <command>` or `another program: <command>`.
 On Linux, `status` also prints `uri-handler-warning` when Gateinto's desktop file is installed
 but another installed default overrides it or no installed default is found,
@@ -357,6 +429,7 @@ config: /home/me/.config/gateinto/gateinto.toml (default location)
 gateway: office: proxy.example.com:443, route mixed (config)
 linked-gateways: none (no directory at /home/me/.config/gateinto/gateways)
 agent: not running
+transparent-sessions: unavailable: transparent sessions need Windows
 uri-handler: gateinto: "/home/me/.local/bin/gateinto" open -- %u
 terminal-sessions: not supported on Linux yet
 terminal-containment: unavailable: terminal sessions need the cgroup v2 hierarchy mounted at /sys/fs/cgroup
@@ -380,22 +453,23 @@ msiexec /x gateinto.msi /qn
 | Install folder in the user `PATH` | removed |
 | `gateinto://` handler (`HKCU\Software\Classes\gateinto`) | removed |
 | Logon autostart entry created by the installer | removed |
+| WinDivert files of the transparent sessions feature | removed (a WinDivert driver that was loaded stays loaded until the next restart, see below) |
 | Uninstall entry | removed |
 | Running agent, its listeners, tunnels and sessions | closed (see below) |
 | Gateinto browser profiles in `%LOCALAPPDATA%\Gateinto\profiles` | deleted |
 | Device key | **kept** |
-| Config file(s), including `%APPDATA%\Gateinto\gateinto.toml`, also when the installer created it | **kept** (by design for the template, not yet verified on Windows) |
+| Config file(s), including `%APPDATA%\Gateinto\gateinto.toml`, also when the installer created it | **kept** (by design for the template; two silent uninstalls kept an edited template in CI on 48379fb, run 46252111394; an unedited one is not yet verified on Windows) |
 | The installer's `ConfigTemplate` marker in `HKCU\Software\Gateinto\Installer` | **kept** (by design, not yet verified on Windows) |
 | Gateways added from links, `%APPDATA%\Gateinto\gateways\*.toml` | **kept** |
 | The user's own Chrome and Edge profiles, other programs' keys | never touched |
 
-Before files are removed, the uninstaller runs `gateinto.exe stop --remove-stale-profiles` as
-the installing user. A running agent closes every session, ends their browsers, deletes their
-profiles and exits; `stop` waits up to 15 seconds until the agent process has exited, so
-`gateinto.exe` is no longer in use when Windows Installer removes it. Then the Gateinto-marked profile directories left by a crashed agent are
-deleted. A profile still held open by a running browser cannot be deleted and is left in
-place. The step's failure does not stop the uninstall, for example when no agent is running.
-Only directories that Gateinto created and marked are deleted.
+Before Windows Installer checks for files in use, it runs
+`gateinto.exe stop --remove-stale-profiles` as the installing user. A running agent closes its
+sessions, ends their browsers, waits for its transparent helper to release the installed files
+and exits. The command also removes Gateinto-marked browser profiles left by a crashed agent.
+Profiles held open by a running browser stay in place. The installer stops if the command
+fails. The uninstall can continue when the agent is already stopped or the executable is
+missing.
 
 During an interactive uninstall a console window may flash briefly while `gateinto.exe stop`
 runs, because `gateinto.exe` is a console program. A major upgrade (installing a newer MSI over
@@ -423,6 +497,12 @@ A major upgrade removes the old version with `gateinto-gui.exe --quit` instead: 
 the GUI the same way but keeps the `Gateinto App` value and its StartupApproved entry, so
 **Start the app at sign-in** stays on. Only an old version that already has this step runs
 it during an upgrade. Installing never runs the GUI.
+
+Removing only the Transparent feature also stops the agent and waits for the elevated helper
+to release `gateinto.exe` and `WinDivert.dll`. The package adds no restart of its own.
+WinDivert's documentation says its driver files can be deleted while the driver runs and
+that the driver is then removed at the next restart, or with `sc stop WinDivert` and
+`sc delete WinDivert` at an elevated prompt once no process uses it.
 
 An uninstall does not revoke anything and does not delete the device identity.
 
@@ -797,13 +877,15 @@ following with the Microsoft Software Key Storage Provider (the runners have no 
 - `reset` refuses a wrong prefix and a missing confirmation, deletes the key with the right
   prefix, keeps the handler, and the next `setup` creates a different SPKI;
 - the script also checks the config template: the first install creates
-  `%APPDATA%\Gateinto\gateinto.toml` with exactly the template's content; the file is then
-  edited with its write time set back to its creation time, and a forced repair
-  (`msiexec /fa`), a default repair (`msiexec /f`), a same-version major upgrade to a second
-  build and back, both uninstalls, the reinstall and another `msiexec /fa` keep the edited
-  content. These checks were added after the
-  last recorded CI run and have not run on Windows yet. A unit test checks that the template
-  parses to the built-in defaults and comments out every setting of `config.example.toml`.
+  `%APPDATA%\Gateinto\gateinto.toml` with the template's text: `Get-Content -Raw` decodes both
+  files and drops a byte order mark, and `-cne` is case-sensitive but culture-aware, not
+  ordinal; the file is then edited with its write time set back to its creation time, and a
+  forced repair (`msiexec /fa`), a default repair (`msiexec /f`), a same-version major upgrade
+  to a second build and back, both uninstalls, the reinstall and another `msiexec /fa` keep the
+  edited content. These checks passed for x64 and for x86 under WOW64 on 48379fb
+  (CI run 46252111394), when the comparison ignored case, and with the case-sensitive comparison
+  on 058acea (CI run 46456492943). A unit test checks that the template parses to the built-in
+  defaults and comments out every setting of `config.example.toml`.
 
 For manual testing, CI runs on a push to `master` and on pull requests, unless they change only
 Markdown or `docs/` files other than `README.md` and `docs/quickstart.md`; when the x64
@@ -812,8 +894,16 @@ lifecycle check passes, the run keeps the MSI it installed as the `gateinto-msi-
 from the CI release build without `-Version`, so it has the `Cargo.toml` version like a
 [local build](#releases), and it is not signed.
 
+The CI `msi` jobs on `windows-latest` build both architectures with the pinned WinDivert
+files. They check that the files are absent by default, that enabling the feature installs
+the expected digests and registry markers, and that feature removal stops a running agent and
+keeps the main application. They also check the feature across repair, same-version upgrade,
+uninstall, and a reinstall with `TRANSPARENT=1`. The compatibility workflow continues to
+exercise the package built without WinDivert.
+
 Not verified: TPM keys, interactive install and uninstall, Windows 10 and 11 client editions (the
-runners are Windows Server), a `gateinto://` link clicked in a real browser, opening the GUI from
+runners are Windows Server), MSI operations with the elevated transparent helper running, a
+`gateinto://` link clicked in a real browser, opening the GUI from
 the Start Menu shortcut, closing the GUI during an interactive uninstall or an upgrade, and
 keeping `Gateinto App` across an upgrade between two versions. The checks that close the GUI and
 remove or keep `Gateinto App` on uninstall passed in CI for x64 and x86; closing the GUI was

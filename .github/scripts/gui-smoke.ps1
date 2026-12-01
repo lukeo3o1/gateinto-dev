@@ -359,8 +359,7 @@ function Send-Keys($Gui, [int[]] $Modifiers, [int] $Key, [int] $Times = 1) {
   Assert-Gui $Gui.Process
 }
 
-function Save-Window($Gui, [IntPtr] $Hwnd, [string] $Name) {
-  Assert-Gui $Gui.Process
+function Get-WindowCapture([IntPtr] $Hwnd, [string] $Name) {
   $window = [GuiSmoke]::Bounds($Hwnd)
   $screen = [GuiSmoke]::Screen()
   $left = [Math]::Max($window.Left, $screen.Left)
@@ -368,9 +367,6 @@ function Save-Window($Gui, [IntPtr] $Hwnd, [string] $Name) {
   $width = [Math]::Min($window.Right, $screen.Right) - $left
   $height = [Math]::Min($window.Bottom, $screen.Bottom) - $top
   if ($width -le 0 -or $height -le 0) { throw "${Name}: the window lies outside the screen" }
-  if ($width -ne $window.Right - $window.Left -or $height -ne $window.Bottom - $window.Top) {
-    Write-Host "::warning::${Name}: the window extends past the screen; only the visible part was captured"
-  }
   $format = [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
   $bitmap = [System.Drawing.Bitmap]::new($width, $height, $format)
   try {
@@ -383,19 +379,58 @@ function Save-Window($Gui, [IntPtr] $Hwnd, [string] $Name) {
     } finally {
       $bitmap.UnlockBits($data)
     }
-    $path = Join-Path $OutDir "$Name.png"
-    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
-  } finally {
+  } catch {
     $bitmap.Dispose()
+    throw
   }
+  [pscustomobject] @{
+    Bitmap = $bitmap
+    Pixels = $pixels
+    Hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($pixels))
+    Left = $left
+    Top = $top
+    Width = $width
+    Height = $height
+    Clipped = $width -ne $window.Right - $window.Left -or $height -ne $window.Bottom - $window.Top
+  }
+}
+
+function Wait-Repaint($Gui, $Previous, [string] $Name) {
+  $deadline = (Get-Date).AddSeconds(10)
+  $last = $null
+  $equal = 0
+  while ((Get-Date) -lt $deadline) {
+    $capture = Get-WindowCapture $Gui.Hwnd $Name
+    $capture.Bitmap.Dispose()
+    if ($capture.Hash -eq $last) { $equal++ } else { $equal = 1 }
+    if ($capture.Hash -ne $Previous.Hash -and $equal -ge 3) { return }
+    $last = $capture.Hash
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Host "::warning::${Name}: the window did not settle on a new frame within 10 seconds"
+}
+
+function Save-Window($Gui, [IntPtr] $Hwnd, [string] $Name) {
+  Assert-Gui $Gui.Process
+  $capture = Get-WindowCapture $Hwnd $Name
+  try {
+    $path = Join-Path $OutDir "$Name.png"
+    $capture.Bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+  } finally {
+    $capture.Bitmap.Dispose()
+  }
+  if ($capture.Clipped) {
+    Write-Host "::warning::${Name}: the window extends past the screen; only the visible part was captured"
+  }
+  $pixels = $capture.Pixels
   $colours = [GuiSmoke]::Colours($pixels, 4096)
   $luma = [GuiSmoke]::Luma($pixels)
-  Write-Host "${Name}.png: ${width}x${height} at ($left, $top), $(if ($colours -ge 4096) { '4096+' } else { $colours }) colours, mean luma $([Math]::Round($luma, 1))"
+  Write-Host "${Name}.png: $($capture.Width)x$($capture.Height) at ($($capture.Left), $($capture.Top)), $(if ($colours -ge 4096) { '4096+' } else { $colours }) colours, mean luma $([Math]::Round($luma, 1))"
   if ($colours -lt 2) { throw "$Name.png is blank: every pixel has the same colour" }
   Assert-Gui $Gui.Process
   [pscustomobject] @{
     Name = $Name
-    Hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($pixels))
+    Hash = $capture.Hash
     Luma = $luma
   }
 }
@@ -442,6 +477,7 @@ function Invoke-Theme([string] $Theme, [string] $Language = 'English') {
   $shots = @(Save-Window $gui $gui.Hwnd "$prefix-0-startup")
   for ($i = 0; $i -lt $pages.Count; $i++) {
     Send-Keys $gui @($VK_CONTROL) (0x31 + $i)
+    if ($i -ge 1) { Wait-Repaint $gui $shots[-1] "$prefix-$($i + 1)-$($pages[$i])" }
     $shots += Save-Window $gui $gui.Hwnd "$prefix-$($i + 1)-$($pages[$i])"
   }
   Assert-Distinct @($shots | Select-Object -Skip 1) "the $Theme page screenshots after Ctrl+1..Ctrl+5"
@@ -573,6 +609,7 @@ ca_file = '$ca'
     $shots = @(Save-Window $gui $gui.Hwnd 'demo-0-startup')
     for ($i = 0; $i -lt $pages.Count; $i++) {
       Send-Keys $gui @($VK_CONTROL) (0x31 + $i)
+      if ($i -ge 1) { Wait-Repaint $gui $shots[-1] "demo-$($i + 1)-$($pages[$i])" }
       $shots += Save-Window $gui $gui.Hwnd "demo-$($i + 1)-$($pages[$i])"
     }
     Assert-Distinct @($shots | Select-Object -Skip 1) 'the demo page screenshots after Ctrl+1..Ctrl+5'
